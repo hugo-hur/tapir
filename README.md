@@ -394,6 +394,13 @@ prior manifests are preserved and recoverable via `tfsck --rollback` /
 See [docs/index-format.md](docs/index-format.md) for the full JSON schema.
 Manifest tar is always the last file on tape, so mounting is fast (eod → back 1 file → read).
 
+> **Manifest format version — 2.0 is forward-incompatible.** The manifest root is a
+> `format_version: 2` object with a dedicated `generations` directory. tapir **2.0
+> reads both** the v2 object and the older v1 bare-array manifests, so tapes written
+> by 1.1.0 mount unchanged. The reverse does **not** hold: **tapir 1.1.0 cannot read a
+> v2 tape** (once 2.0 writes a manifest to it). Do not mix 1.1.0 and 2.0 writers on the
+> same cartridge.
+
 **Index identification:** every manifest member carries a PAX extended-header
 xattr `user.tapir.magic = tapir-index-v1`. `tapir` and `tfsck` treat a tape file
 as a tapir index only when its sole member is `manifest.json` **and** carries
