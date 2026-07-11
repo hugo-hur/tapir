@@ -158,11 +158,16 @@ namespace tapir
         bool write_manifest_at_eod(const std::function<std::string(int manifest_tape_file)> &make_manifest,
                                    int &out_tape_file);
 
-        // Rewind to start of tape and write the manifest as tape file 0.
-        // Used by mktapir --force to logically reformat a tape. On WORM tapes
-        // this will be rejected by the drive if any data already exists.
-        bool overwrite_from_start(int block_factor,
-                                  const std::function<std::string()> &make_manifest);
+        // Rewind to start of tape, then write an optional data archive as tape file 0
+        // (skipped if write_data is null) followed by the manifest as the next tape
+        // file. `out_data_tape_file` receives 0. Used by mktapir --force to logically
+        // reformat a tape and by one-step create to lay data down from BOT; the
+        // manifest-only case (write_data null) is the old reformat behaviour. On WORM
+        // tapes the drive rejects this if any data already exists.
+        bool create_from_start(int block_factor,
+                               const std::function<bool(struct archive *)> &write_data,
+                               const std::function<std::string(int data_tape_file)> &make_manifest,
+                               int &out_data_tape_file);
 
     private:
         bool position_latest_manifest();
@@ -173,6 +178,13 @@ namespace tapir
         bool seek_to(int tape_file, int64_t block_within_file);
         bool fsr(int64_t n); // MTFSR within the current tape file
         bool write_tape_file(int block_factor, const std::function<bool(struct archive *)> &writer);
+        // Write an optional data archive (skipped if null) at the CURRENT tape position
+        // as `data_tape_file`, then the manifest as the next tape file. Shared body of
+        // append() (positioned at EOD) and create_from_start() (positioned at BOT).
+        bool write_data_and_manifest(int block_factor,
+                                     const std::function<bool(struct archive *)> &write_data,
+                                     const std::function<std::string(int)> &make_manifest,
+                                     int data_tape_file);
         bool ctl(short op, int count); // st driver MTIOCTOP wrapper (<sys/mtio.h>)
 
         std::string dev_;

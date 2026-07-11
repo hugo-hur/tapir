@@ -68,4 +68,25 @@ else bad "append_verify_content" "mount failed"; fi
 "$BIN/tfsck" "$DEV" -b "$BF" -m "$BF" >>"$WORK/tfsck.log" 2>&1
 res $? "tfsck_append"
 
+# ── one-step create: `mktapir <device> <file.tar>` lays the data down as tape file 0
+# and the manifest as file 1 in a single step (no init-then-append). --force because
+# the tape still holds the append-test data (already verified above). Reuses plain.tar.
+"$BIN/mktapir" "$DEV" "$WORK/plain.tar" --force -b "$BF" -m "$BF" >>"$WORK/create.log" 2>&1
+res $? "create_one_step"
+# Data must land at tape file 0 (create_from_start rewinds to BOT); the manifest then
+# follows at file 1, which the mount below confirms by reading it from EOD.
+grep -q "as tape file 0" "$WORK/create.log"; res $? "create_data_at_file_0" "data at tape file 0"
+
+if mnt_up; then
+    v=0
+    for f in plain_a plain_b; do
+        [ "$(shaof "$MNT/$f")" = "${SHA[$f]}" ] || { v=1; say "  content mismatch $f"; }
+    done
+    res $v "create_verify_content" "one-step create members read back from tape"
+    mnt_down
+else bad "create_verify_content" "mount failed"; fi
+
+"$BIN/tfsck" "$DEV" -b "$BF" -m "$BF" >>"$WORK/tfsck_create.log" 2>&1
+res $? "tfsck_create"
+
 tt_finish

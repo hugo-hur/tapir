@@ -223,19 +223,20 @@ static int do_import(const std::string &dev, const std::vector<int> &files, int 
     return 0;
 }
 
-// init: write a fresh empty tapir index on a blank (or force-overwritten) tape.
-//
-// TODO: let the create/convert path populate the tape in one step — accept an
-// optional `<file.tar>` or `-T <filelist>` (same inputs as `append`) so that
-// `mktapir <device> file.tar` (or `-T list`) writes a fresh index AND streams
-// the data as tape file 0, instead of requiring init-then-append. `do_append`
-// already handles the no-existing-index case (it starts a fresh index when no
-// manifest is found), so this is mostly wiring the init command's argv to the
-// append data path when a tar/filelist is supplied, and keeping the empty-index
-// behaviour when it is not.
-static int do_init(const std::string &dev, int mbf, bool force)
+static int append_data(Tape &tape, Index &idx, const std::string &tarpath,
+                       const std::string &filelist, int bf, int mbf, bool verbose,
+                       bool from_start);
+
+// init/create: write a fresh tapir index at the start of a blank (or force-overwritten)
+// tape. With no data input this writes an empty index (the classic behaviour). With a
+// <file.tar> or -T <filelist> it streams that data as tape file 0 in the same step,
+// then the manifest as tape file 1 — no separate append needed.
+static int do_init(const std::string &dev, const std::string &tarpath,
+                   const std::string &filelist, int bf, int mbf, bool verbose, bool force)
 {
     Tape tape(dev, mbf);
+    tape.set_verbose(verbose);
+    const bool has_data = !tarpath.empty() || !filelist.empty();
 
     bool full = false;
     const int count = tape.survey(full);
@@ -253,30 +254,26 @@ static int do_init(const std::string &dev, int mbf, bool force)
     if (count > 0 && !force)
     {
         std::fprintf(stderr,
-                     "mktapir: tape already has %d file(s) — refusing to write a blank index.\n"
-                     "         Use --force to write a new empty index at start of tape anyway.\n"
+                     "mktapir: tape already has %d file(s) — refusing to write a new index.\n"
+                     "         Use --force to rewind and overwrite at start of tape anyway.\n"
                      "         In this case existing data on tape will be lost.\n",
                      count);
         return 1;
     }
+    if (count > 0)
+        std::fprintf(stderr,
+                     "mktapir: WARNING: tape has %d existing file(s); rewinding and writing at\n"
+                     "         start of tape. Existing data will be inaccessible (on WORM tapes\n"
+                     "         the drive will reject this write).\n",
+                     count);
 
     Index idx;
-    bool ok;
-    if (count > 0)
-    {
-        std::fprintf(stderr,
-                     "mktapir: WARNING: tape has %d existing file(s); rewinding and writing\n"
-                     "         blank index at start of tape. Existing data will be inaccessible\n"
-                     "         (on WORM tapes the drive will reject this write).\n",
-                     count);
-        ok = tape.overwrite_from_start(mbf, [&]() { return idx.serialize(-1, mbf, 0); }); // manifest at file 0
-    }
-    else
-    {
-        int dtf = 0;
-        ok = tape.append(mbf, nullptr, [&](int mp) { return idx.serialize(-1, mbf, mp); }, dtf);
-    }
-    if (!ok)
+    if (has_data) // one-step create: data at tape file 0, manifest at file 1
+        return append_data(tape, idx, tarpath, filelist, bf, mbf, verbose, /*from_start=*/true);
+
+    // Empty index: blank manifest at start of tape (no data file).
+    int dtf = 0;
+    if (!tape.create_from_start(mbf, nullptr, [&](int mp) { return idx.serialize(-1, mbf, mp); }, dtf))
     {
         std::fprintf(stderr, "mktapir: failed to write index\n");
         return 1;
@@ -292,31 +289,15 @@ static int do_init(const std::string &dev, int mbf, bool force)
 // tarpath: path to a .tar file to re-stream (empty when using filelist mode).
 // filelist: path to a file containing one disk path per line, or "-" for stdin
 //           (empty when using tarpath mode).
-static int do_append(const std::string &dev, const std::string &tarpath,
-                     const std::string &filelist, int bf, int mbf, bool verbose)
+// Collect files (from a tar file or a path list) into a new tape file and append the
+// updated manifest. The Index is supplied by the caller — loaded from the existing
+// manifest for `append`, or fresh for one-step `create`. When from_start is true the
+// data is written at BOT (tape file 0) via create_from_start (one-step create/--force);
+// otherwise it is appended at EOD.
+static int append_data(Tape &tape, Index &idx, const std::string &tarpath,
+                       const std::string &filelist, int bf, int mbf, bool verbose,
+                       bool from_start)
 {
-    Tape tape(dev, mbf);
-    tape.set_verbose(verbose); // narrate tape positioning/reads
-    Index idx;
-
-    std::string manifest;
-    if (tape.read_latest_manifest(manifest))
-    {
-        try
-        {
-            idx.load(manifest);
-            std::fprintf(stderr, "mktapir: loaded existing index (%zu file(s))\n", idx.flat().size());
-        }
-        catch (const std::exception &ex)
-        {
-            std::fprintf(stderr, "mktapir: existing manifest unreadable (%s); starting fresh\n", ex.what());
-        }
-    }
-    else
-    {
-        std::fprintf(stderr, "mktapir: no existing manifest; starting a new index\n");
-    }
-
     struct AppendRec { std::string name, sha; uint64_t size; time_t mtime; mode_t mode;
                        int64_t block, offset; };
     std::vector<AppendRec> collected;
@@ -386,12 +367,10 @@ static int do_append(const std::string &dev, const std::string &tarpath,
             std::fprintf(stderr, "mktapir: empty file list\n");
             return 1;
         }
-        ok = tape.append(
-            bf,
-            [&](struct archive *out)
-            { return tar_create_from_paths_with_blocks(paths, out, bsize, on_member); },
-            make_manifest,
-            dtf);
+        auto writer = [&](struct archive *out)
+        { return tar_create_from_paths_with_blocks(paths, out, bsize, on_member); };
+        ok = from_start ? tape.create_from_start(bf, writer, make_manifest, dtf)
+                        : tape.append(bf, writer, make_manifest, dtf);
     }
     else
     {
@@ -405,12 +384,10 @@ static int do_append(const std::string &dev, const std::string &tarpath,
             return 1;
         }
         source_desc = tarpath;
-        ok = tape.append(
-            bf,
-            [&](struct archive *out)
-            { return tar_copy_members_with_blocks(in.get(), out, bsize, on_member); },
-            make_manifest,
-            dtf);
+        auto writer = [&](struct archive *out)
+        { return tar_copy_members_with_blocks(in.get(), out, bsize, on_member); };
+        ok = from_start ? tape.create_from_start(bf, writer, make_manifest, dtf)
+                        : tape.append(bf, writer, make_manifest, dtf);
     }
 
     if (!ok)
@@ -418,11 +395,39 @@ static int do_append(const std::string &dev, const std::string &tarpath,
         std::fprintf(stderr, "mktapir: append failed\n");
         return 1;
     }
-    std::fprintf(stderr, "mktapir: appended %zu file(s) from %s as tape file %d; index updated\n",
+    std::fprintf(stderr, "mktapir: wrote %zu file(s) from %s as tape file %d; index updated\n",
                  collected.size(), source_desc.c_str(), dtf);
     std::fprintf(stderr, "mktapir: volume %s, write-generation %llu\n",
                  idx.volume_uuid().c_str(), static_cast<unsigned long long>(idx.latest_generation()));
     return 0;
+}
+
+// append: load the existing manifest (or start fresh) and append data at EOD.
+static int do_append(const std::string &dev, const std::string &tarpath,
+                     const std::string &filelist, int bf, int mbf, bool verbose)
+{
+    Tape tape(dev, mbf);
+    tape.set_verbose(verbose); // narrate tape positioning/reads
+    Index idx;
+
+    std::string manifest;
+    if (tape.read_latest_manifest(manifest))
+    {
+        try
+        {
+            idx.load(manifest);
+            std::fprintf(stderr, "mktapir: loaded existing index (%zu file(s))\n", idx.flat().size());
+        }
+        catch (const std::exception &ex)
+        {
+            std::fprintf(stderr, "mktapir: existing manifest unreadable (%s); starting fresh\n", ex.what());
+        }
+    }
+    else
+    {
+        std::fprintf(stderr, "mktapir: no existing manifest; starting a new index\n");
+    }
+    return append_data(tape, idx, tarpath, filelist, bf, mbf, verbose, /*from_start=*/false);
 }
 
 static void usage(const char *argv0)
@@ -430,11 +435,14 @@ static void usage(const char *argv0)
     std::fprintf(stderr,
                  "mktapir " PACKAGE_VERSION " — build/convert the tapir index on a tape\n"
                  "usage:\n"
-                 "  %s <tape-device> [-m <manifest-bf>] [--force]\n"
-                 "      Write a fresh empty tapir index on a blank tape. Refuses if the tape\n"
+                 "  %s <tape-device> [<file.tar>] [-T <filelist>] [-b <block-factor>] [-m <manifest-bf>] [--force] [-v]\n"
+                 "      Create the tapir index at the start of tape. With no data argument,\n"
+                 "      writes a fresh EMPTY index (does not read stdin). With <file.tar> or\n"
+                 "      -T <filelist> (same inputs as `append`), streams that data as tape\n"
+                 "      file 0 and the manifest as file 1 in one step. Refuses if the tape\n"
                  "      already has files unless --force is given; --force rewinds to the\n"
-                 "      start of tape and overwrites with a blank index (on WORM tapes the\n"
-                 "      drive will reject this if data already exists).\n"
+                 "      start of tape and overwrites (on WORM tapes the drive will reject\n"
+                 "      this if data already exists).\n"
                  "  %s import <tape-device> [-f <tape-files>] [-b <block-factor>] [-m <manifest-bf>] [-v]\n"
                  "      Index existing tar tape files and write an updated manifest at end of\n"
                  "      tape. With no -f, scans every data tape file (manifest files are\n"
@@ -461,17 +469,36 @@ int main(int argc, char **argv)
     {
         TapeOpts opts;
         opts.device = argv[1];
+        std::string tarpath, filelist;
         bool force = false;
-        auto extra = [&](const char *a, int &, int, char **) -> bool {
+
+        // Optional positional tarpath: present when the next arg is not a flag.
+        int start = 2;
+        if (start < argc && argv[start][0] != '-')
+            tarpath = argv[start++];
+
+        auto extra = [&](const char *a, int &i, int argc, char **argv) -> bool {
             if (std::strcmp(a, "--force") == 0) { force = true; return true; }
+            if ((std::strcmp(a, "-T") == 0 || std::strcmp(a, "--files-from") == 0) && i + 1 < argc)
+            {
+                filelist = argv[++i];
+                return true;
+            }
             return false;
         };
-        if (!parse_tape_opts(argc, argv, 2, opts, argv[0], extra))
+        if (!parse_tape_opts(argc, argv, start, opts, argv[0], extra))
         {
             usage(argv[0]);
             return 2;
         }
-        return do_init(opts.device, opts.mbf, force);
+        if (!tarpath.empty() && !filelist.empty())
+        {
+            std::fprintf(stderr, "mktapir: a positional tar file and -T are mutually exclusive\n");
+            return 2;
+        }
+        // Unlike `append`, a bare `mktapir <device>` with no data input writes an EMPTY
+        // index (it does not read stdin) — so filelist is left empty here, not "-".
+        return do_init(opts.device, tarpath, filelist, opts.bf, opts.mbf, opts.verbose, force);
     }
 
     if (argc >= 3 && std::strcmp(argv[1], "import") == 0)

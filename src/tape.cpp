@@ -419,6 +419,22 @@ namespace tapir
         return archive_write_close(a.get()) == ARCHIVE_OK; // fd closes after → st writes a filemark
     }
 
+    bool Tape::write_data_and_manifest(int block_factor,
+                                       const std::function<bool(struct archive *)> &write_data,
+                                       const std::function<std::string(int)> &make_manifest,
+                                       int data_tape_file)
+    {
+        if (write_data)
+        { // data first (skipped if null)…
+            if (!write_tape_file(block_factor, write_data))
+                return false;
+        }
+        const std::string manifest = make_manifest(data_tape_file);
+        return write_tape_file(mbf_, // …then the index
+                               [&](struct archive *a)
+                               { return tar_write_member(a, "manifest.json", manifest); });
+    }
+
     bool Tape::append(int block_factor, const std::function<bool(struct archive *)> &write_data,
                       const std::function<std::string(int)> &make_manifest, int &out_dtf)
     {
@@ -428,16 +444,7 @@ namespace tapir
         if (dtf < 0)
             return false;
         out_dtf = dtf;
-
-        if (write_data)
-        { // data first (skipped if null)…
-            if (!write_tape_file(block_factor, write_data))
-                return false;
-        }
-        const std::string manifest = make_manifest(dtf);
-        return write_tape_file(mbf_, // …then the index
-                               [&](struct archive *a)
-                               { return tar_write_member(a, "manifest.json", manifest); });
+        return write_data_and_manifest(block_factor, write_data, make_manifest, dtf);
     }
 
     bool Tape::open_write_at_eod(int block_factor,
@@ -492,15 +499,14 @@ namespace tapir
         return true;
     }
 
-    bool Tape::overwrite_from_start(int block_factor,
-                                    const std::function<std::string()> &make_manifest)
+    bool Tape::create_from_start(int block_factor,
+                                 const std::function<bool(struct archive *)> &write_data,
+                                 const std::function<std::string(int)> &make_manifest, int &out_dtf)
     {
         if (!rewind())
             return false;
-        const std::string manifest = make_manifest();
-        return write_tape_file(block_factor,
-                               [&](struct archive *a)
-                               { return tar_write_member(a, "manifest.json", manifest); });
+        out_dtf = 0; // data (if any) lands at BOT == tape file 0
+        return write_data_and_manifest(block_factor, write_data, make_manifest, 0);
     }
 
 } // namespace tapir
