@@ -65,6 +65,15 @@ namespace tapir
         int file_number();       // current tape file number (mt status), or -1 on error
         int64_t block_number();  // current absolute block address (mt_blkno), or -1 on error
 
+        // TODO: auto-eject flag. Add Tape::eject() = ctl(MTOFFL, 1) (st driver: rewind +
+        // unload) and an opt-in flag that ejects the cartridge ONLY after a SUCCESSFUL
+        // operation — tapir mount (`-o eject`, in t_destroy after the writer has drained
+        // and the final sync succeeded), mktapir (`--eject`, after init/append/import
+        // return 0), and tfsck (`--eject`, after verify returns 0). Leave the tape loaded
+        // on any failure so it can be diagnosed. MTOFFL is a plain MTIOCTOP ioctl, so it
+        // works unprivileged (no CAP_SYS_RAWIO, unlike the SG_IO capacity path) and is
+        // WORM-safe. Best shared as one helper all three tools call on success.
+
         // How to move the tape from file `current` (-1 = position unknown) to file
         // `target`, expressed as: [rewind] then bsf(bsf) then fsf(fsf). Pure (no I/O)
         // so it can be unit-tested. Invariant: it never emits a bsf that would cross
