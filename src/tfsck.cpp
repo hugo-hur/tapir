@@ -68,8 +68,14 @@ static int do_verify(const std::string &device, int bf, int mbf, bool verbose)
     std::map<int, std::map<std::string, std::string>> expected; // dtf -> {path: sha256}
     std::map<int, int> bf_of;
     int missing_block_offsets = 0;
+    int index_only = 0; // 0-size files (data_tape_file < 0): no tape data to verify
     for (const auto &f : index.flat())
     {
+        if (f.data_tape_file < 0)
+        {
+            ++index_only;
+            continue;
+        }
         expected[f.data_tape_file][f.path] = f.sha256;
         bf_of[f.data_tape_file] = f.block_factor ? f.block_factor : bf;
         if (f.block_number < 0 || f.block_offset < 0)
@@ -153,6 +159,8 @@ static int do_verify(const std::string &device, int bf, int mbf, bool verbose)
 
     std::printf("--- %d verified, %d orphan(s) (deleted-but-retained), %d failure(s) ---\n",
                 verified, orphans, failures);
+    if (index_only > 0)
+        std::printf("--- %d index-only file(s) (0-size, no tape data) ---\n", index_only);
 
     if (reindexed > 0)
     {

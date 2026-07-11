@@ -337,6 +337,8 @@ namespace
             return -ENOENT;
         if (n->is_dir)
             return -EISDIR;
+        if (n->size == 0)
+            return 0; // 0-size files are index-only (no tape data); every read is EOF
 
         int fd;
         uint64_t fsize;
@@ -405,7 +407,6 @@ namespace
 
     // On file close, hand the temp fd to the WriterThread for async tape write.
     // n->staged keeps the fd alive for t_read while the write is in progress.
-    // TODO: make 0-size files index-only to allow later data appends.
     int t_release(const char *, struct fuse_file_info *fi)
     {
         std::lock_guard<std::mutex> lk(g->mtx);
@@ -420,17 +421,29 @@ namespace
             h->node->mtime  = std::time(nullptr);
             h->node->writing = nullptr;
 
-            auto st = std::make_shared<Staged>();
-            st->size  = h->pos;
-            st->mtime = h->node->mtime;
-            st->fd    = std::move(h->fd);
-            h->node->staged = st;
+            if (h->pos == 0)
+            {
+                // 0-size files carry no tape data: index only, no member written.
+                // data_tape_file = -1 marks "no data on tape" (the Node default 0
+                // would falsely attribute the file to tape file 0); t_read returns
+                // EOF for these and tfsck skips them.
+                h->node->data_tape_file = -1;
+                g->index.mark_dirty();
+            }
+            else
+            {
+                auto st = std::make_shared<Staged>();
+                st->size  = h->pos;
+                st->mtime = h->node->mtime;
+                st->fd    = std::move(h->fd);
+                h->node->staged = st;
 
-            const time_t snap_mtime = h->node->mtime; // snapshot before any utimens race
-            const std::string member{member_name(h->path.c_str())};
-            if (g->writer)
-                g->writer->enqueue_file(h->node, std::move(st), member, snap_mtime);
-            g->index.mark_dirty();
+                const time_t snap_mtime = h->node->mtime; // snapshot before any utimens race
+                const std::string member{member_name(h->path.c_str())};
+                if (g->writer)
+                    g->writer->enqueue_file(h->node, std::move(st), member, snap_mtime);
+                g->index.mark_dirty();
+            }
         }
         g->writers.erase(it);
         return 0;

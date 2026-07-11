@@ -268,6 +268,31 @@ static void test_release_flushed_staged()
     CHECK(!c->staged);                 // unaffected
 }
 
+// Guards the 0-size-file → index-only path. A 0-byte file carries no tape data:
+// the FUSE writer records it with data_tape_file = -1 (never enqueues a member),
+// and that sentinel must survive serialize -> load rather than collapsing back to
+// the Node default of 0 (which would falsely attribute the file to tape file 0 and
+// send tfsck/read after nonexistent bytes). Sits alongside a normal file to prove
+// the two group into separate archives and both round-trip.
+static void test_zero_size_index_only()
+{
+    std::puts("-- 0-size file round-trips as index-only (data_tape_file = -1)");
+    Index idx = make_index();
+    idx.add_file("real.bin", 100, "sha_r", 0, 256, 1000, 0644);
+    idx.add_file("empty",      0, "",     -1, 0, 2000, 0644); // index-only sentinel
+
+    Index loaded;
+    loaded.load(idx.serialize(0, 256));
+    const Node *e = loaded.resolve("empty");
+    const Node *r = loaded.resolve("real.bin");
+    CHECK(e != nullptr);
+    CHECK(e && e->size == 0);
+    CHECK(e && e->data_tape_file == -1); // sentinel preserved, not reset to 0
+    CHECK(r != nullptr);
+    CHECK(r && r->size == 100);
+    CHECK(r && r->data_tape_file == 0);  // real data still attributed to its tape file
+}
+
 // ── main ──────────────────────────────────────────────────────────────────────
 
 int main()
@@ -284,6 +309,7 @@ int main()
     test_sibling_files_unaffected();
     test_block_number_reset_on_overwrite();
     test_release_flushed_staged();
+    test_zero_size_index_only();
 
     std::printf("=== %d passed, %d failed ===\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
