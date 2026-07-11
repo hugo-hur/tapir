@@ -49,12 +49,17 @@ protected:
     // OpenWrite goes through ensure_open() (the one step that needs friendship).
     static auto       &open_write(WriterThread &w);   // std::optional<WriterThread::OpenWrite>&
     static bool        ensure_open(WriterThread &w);   // open a data tape file if none is in progress
+    // The tape-full flag (guarded by state_mtx). A member write sets it on Early
+    // Warning or a failed/too-big write; access it under state_mtx(w). ensure_open()
+    // consults it directly to refuse opening a NEW data file after sealing.
+    static bool       &full_flag(WriterThread &w);
 };
 
 // Task factories — the concrete WriterTask subclasses stay internal to
 // writer_task.cpp; callers (WriterThread) only see the base and these.
 std::unique_ptr<WriterTask> make_write_member_task(Node *node, std::shared_ptr<Staged> data,
-                                                   std::string path, time_t mtime);
+                                                   std::string member, std::string full_path,
+                                                   time_t mtime);
 // Creates a sync task; out_future receives the future to wait on for completion.
 std::unique_ptr<WriterTask> make_sync_task(std::future<void> &out_future);
 

@@ -186,16 +186,21 @@ namespace tapir
         return bsf(2) && fsf(1);
     }
 
+    bool Tape::mt_status(struct mtget &g)
+    {
+        Fd fd(::open(dev_.c_str(), O_RDONLY));
+        if (!fd.valid())
+            return false;
+        return ioctl(fd.get(), MTIOCGET, &g) == 0;
+    }
+
     int Tape::survey(bool &full)
     {
         full = false;
         if (!eod()) // one fast locate to end-of-data
             return -1;
-        Fd fd(::open(dev_.c_str(), O_RDONLY));
-        if (!fd.valid())
-            return -1;
         struct mtget g{};
-        if (ioctl(fd.get(), MTIOCGET, &g) != 0)
+        if (!mt_status(g))
             return -1;
         full = GMT_EOT(g.mt_gstat) != 0; // at physical end of tape → no room for an index
         const int count = g.mt_fileno >= 0 ? static_cast<int>(g.mt_fileno) : 0;
@@ -203,6 +208,14 @@ namespace tapir
             std::fprintf(stderr, "  tape: end-of-data — %d file(s) on tape%s\n",
                          count, full ? ", tape is FULL" : "");
         return count;
+    }
+
+    bool Tape::at_early_warning(int fd)
+    {
+        struct mtget g{};
+        if (ioctl(fd, MTIOCGET, &g) != 0) // query on the caller's open write fd
+            return false;
+        return GMT_EOT(g.mt_gstat) != 0;
     }
 
     // ── capacity (SCSI Tape Capacity log page 0x31) ─────────────────────────────────

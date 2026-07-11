@@ -263,6 +263,8 @@ namespace
         std::lock_guard<std::mutex> lk(g->mtx);
         if (under_tapir(path))
             return -EPERM; // the .tapir control dir is read-only
+        if (g->writer && g->writer->tape_full())
+            return -ENOSPC; // tape sealed at Early Warning — no new data accepted
         if (g->index.resolve(path))
             return -EEXIST;
         Node *n = g->index.create_file(path);
@@ -291,6 +293,8 @@ namespace
         if (it == g->writers.end())
             return -EBADF;
         WriteHandle *h = it->second.get();
+        if (g->writer && g->writer->tape_full())
+            return -ENOSPC; // tape sealed at Early Warning — stop accepting data now
         if (static_cast<uint64_t>(off) != h->pos)
             return -EINVAL; // sequential only
         const ssize_t w = pwrite(h->fd.get(), buf, size, off);
@@ -431,6 +435,18 @@ namespace
                 h->node->data_tape_file = -1;
                 g->index.mark_dirty();
             }
+            else if (g->writer && g->writer->tape_full())
+            {
+                // Tape sealed at Early Warning: this fully-written file cannot reach
+                // tape. Drop it from the index so the manifest never claims untaped
+                // data, and log loudly. The application already saw close() succeed —
+                // POSIX offers no way to report a deferred write failure here. The
+                // staged temp fd is freed with the WriteHandle below. (h->node is
+                // dangling after this unlink; do not touch it again.)
+                std::fprintf(stderr, "tapir: tape full — '%s' was not written to tape\n",
+                             h->path.c_str());
+                g->index.unlink_file(h->path);
+            }
             else
             {
                 auto st = std::make_shared<Staged>();
@@ -442,7 +458,7 @@ namespace
                 const time_t snap_mtime = h->node->mtime; // snapshot before any utimens race
                 const std::string member{member_name(h->path.c_str())};
                 if (g->writer)
-                    g->writer->enqueue_file(h->node, std::move(st), member, snap_mtime);
+                    g->writer->enqueue_file(h->node, std::move(st), member, h->path, snap_mtime);
                 g->index.mark_dirty();
             }
         }

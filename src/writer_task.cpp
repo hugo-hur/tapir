@@ -24,6 +24,7 @@ namespace tapir
     std::mutex &WriterTask::state_mtx(WriterThread &w)    { return w.state_mtx_; }
     int         WriterTask::block_factor(WriterThread &w) { return w.block_factor_; }
     auto       &WriterTask::open_write(WriterThread &w)   { return w.open_write_; }
+    bool       &WriterTask::full_flag(WriterThread &w)    { return w.full_; }
 
     // Open a fresh data tape file at EOD if none is currently in progress. The one
     // step that must construct the private OpenWrite, so it lives in the friended
@@ -31,7 +32,12 @@ namespace tapir
     bool WriterTask::ensure_open(WriterThread &w)
     {
         if (w.open_write_)
-            return true;
+            return true; // already open — in-flight members keep using it
+        {
+            std::lock_guard<std::mutex> gl(w.state_mtx_);
+            if (w.full_)
+                return false; // sealed at Early Warning: never open a NEW data file
+        }
         ArchiveWritePtr ar;
         Fd fd;
         int tape_file = -1;
@@ -49,15 +55,16 @@ namespace tapir
         {
         public:
             WriteMemberTask(Node *node, std::shared_ptr<Staged> data,
-                            std::string path, time_t mtime)
+                            std::string member, std::string full_path, time_t mtime)
                 : node_(node), data_(std::move(data)),
-                  path_(std::move(path)), mtime_(mtime) {}
+                  path_(std::move(member)), full_path_(std::move(full_path)), mtime_(mtime) {}
             void run(WriterThread &w) override;
 
         private:
             Node                   *node_;
             std::shared_ptr<Staged> data_;
-            std::string             path_;
+            std::string             path_;      // tar member name
+            std::string             full_path_; // index path, for drop-on-full
             time_t                  mtime_;
         };
 
@@ -75,6 +82,20 @@ namespace tapir
 
         void WriteMemberTask::run(WriterThread &w)
         {
+            // Already sealed (an earlier member hit Early Warning, or a write failed):
+            // this member cannot be written — drop it rather than misrepresent it.
+            {
+                std::lock_guard<std::mutex> gl(state_mtx(w));
+                if (full_flag(w)) {
+                    std::fprintf(stderr,
+                        "tapir: writer: tape full — '%s' not written to tape; dropping from index\n",
+                        full_path_.c_str());
+                    node_->staged.reset();
+                    index(w).unlink_file(full_path_);
+                    return;
+                }
+            }
+
             // Open a new tape file if none is currently in progress.
             if (!ensure_open(w)) {
                 std::lock_guard<std::mutex> gl(state_mtx(w));
@@ -103,9 +124,23 @@ namespace tapir
                 std::fprintf(stderr,
                              "tapir: writer: wrote '%s' -> tape file %d block %" PRId64 " offset %" PRId64 "\n",
                              path_.c_str(), ow->tape_file, blk, off);
+                // Seal if this write crossed Early Warning — queried on the OPEN write fd
+                // (the st node is single-open, so a second fd would fail). No further
+                // members are written; worker_loop's maybe_seal() flushes the manifest.
+                if (!full_flag(w) && tape(w).at_early_warning(ow->fd.get())) {
+                    full_flag(w) = true;
+                    std::fprintf(stderr, "tapir: writer: '%s' crossed Early Warning — sealing tape\n",
+                                 path_.c_str());
+                }
             } else {
-                std::fprintf(stderr, "tapir: writer: FAILED to write '%s'\n", path_.c_str());
-                node_->staged.reset(); // write failed: data is not on tape, drop the staged copy
+                // Write failed — most likely true end-of-media. Seal, then drop the node
+                // so the manifest never claims a file whose data is not on tape.
+                full_flag(w) = true;
+                std::fprintf(stderr,
+                             "tapir: writer: FAILED to write '%s' — tape full; dropping from index\n",
+                             full_path_.c_str());
+                node_->staged.reset();
+                index(w).unlink_file(full_path_);
             }
         }
 
@@ -173,9 +208,11 @@ namespace tapir
 
     // ── factories ───────────────────────────────────────────────────────────────
     std::unique_ptr<WriterTask> make_write_member_task(Node *node, std::shared_ptr<Staged> data,
-                                                       std::string path, time_t mtime)
+                                                       std::string member, std::string full_path,
+                                                       time_t mtime)
     {
-        return std::make_unique<WriteMemberTask>(node, std::move(data), std::move(path), mtime);
+        return std::make_unique<WriteMemberTask>(node, std::move(data), std::move(member),
+                                                 std::move(full_path), mtime);
     }
 
     std::unique_ptr<WriterTask> make_sync_task(std::future<void> &out_future)

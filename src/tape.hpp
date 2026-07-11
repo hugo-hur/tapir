@@ -31,6 +31,8 @@
 #include <string>
 #include <vector>
 
+struct mtget; // <sys/mtio.h> — forward-declared to keep it out of this header
+
 namespace tapir
 {
 
@@ -75,6 +77,14 @@ namespace tapir
         // on error) and sets `full` if the tape is at end-of-tape — i.e. there is
         // no room to append an index (e.g. a tar that spans onto another tape).
         int survey(bool &full);
+
+        // True if the drive is at the LTO Early Warning / end-of-tape mark (MTIOCGET
+        // GMT_EOT) — i.e. the last write crossed into the reserved trailer headroom.
+        // Queried on `fd`, which MUST be the caller's already-open write fd: the st
+        // driver allows only one open of the -nst node at a time, so the writer cannot
+        // open a second fd mid-batch to check. Checked after each member write to seal
+        // the tape. Returns false on any query error.
+        bool at_early_warning(int fd);
 
         // Total and remaining capacity of the loaded cartridge, in BYTES, from the
         // drive's SCSI Tape Capacity log page (0x31) via LOG SENSE over SG_IO. Issued
@@ -186,6 +196,7 @@ namespace tapir
         // within the tape file, as recorded in Node::block_number at write time.
         bool seek_to(int tape_file, int64_t block_within_file);
         bool fsr(int64_t n); // MTFSR within the current tape file
+        bool mt_status(struct mtget &g); // open dev_, MTIOCGET into g; false on error
         bool write_tape_file(int block_factor, const std::function<bool(struct archive *)> &writer);
         // Write an optional data archive (skipped if null) at the CURRENT tape position
         // as `data_tape_file`, then the manifest as the next tape file. Shared body of

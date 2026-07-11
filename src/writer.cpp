@@ -63,14 +63,34 @@ namespace tapir
             queue_.pop_front();
             lk.unlock();
             task->run(*this);
+            maybe_seal(); // seal (once) if the write just hit Early Warning
             lk.lock();
         }
     }
 
-    void WriterThread::enqueue_file(Node *node, std::shared_ptr<Staged> data,
-                                    std::string path, time_t mtime)
+    void WriterThread::maybe_seal()
     {
-        push(make_write_member_task(node, std::move(data), std::move(path), mtime));
+        bool need_seal = false;
+        {
+            std::lock_guard<std::mutex> gl(state_mtx_);
+            if (full_ && !sealed_)
+                sealed_ = need_seal = true;
+        }
+        if (!need_seal)
+            return;
+        // Enqueue the final manifest flush. It rides behind any already-queued member
+        // writes (FIFO), so the manifest still lands as the last tape file at EOD. The
+        // future is discarded — this is a background seal, not a caller-driven sync.
+        std::fprintf(stderr, "tapir: writer: tape at Early Warning — sealing (final manifest flush)\n");
+        std::future<void> fut;
+        push(make_sync_task(fut));
+    }
+
+    void WriterThread::enqueue_file(Node *node, std::shared_ptr<Staged> data,
+                                    std::string member, std::string full_path, time_t mtime)
+    {
+        push(make_write_member_task(node, std::move(data), std::move(member),
+                                    std::move(full_path), mtime));
     }
 
     void WriterThread::sync(std::unique_lock<std::mutex> &lk)
