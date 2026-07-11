@@ -342,7 +342,12 @@ namespace tapir
             return false;
         const bool ok = tar_for_each_member_with_blocks(
             a.get(), static_cast<int64_t>(block_factor) * 512, cb, on_header);
-        file_number(); // capture post-read position (see read_latest_manifest)
+        // The scan leaves the tape at end-of-data. Invalidate the tracked position so
+        // the next read_member(file, 0) actually repositions to the file's start: a
+        // stale current_file_ == that file would make plan_seek a no-op and start the
+        // read at the trailing filemark (forcing the slow fallback). Same invalidation
+        // read_member and scan_archive_detect_with_blocks already use post-read.
+        current_file_ = -1;
         return ok;
     }
 

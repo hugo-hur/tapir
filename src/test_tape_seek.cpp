@@ -41,10 +41,16 @@ int main()
         {});
 
     // The actual test: random-access read of each member via its (block, offset).
+    // Out-params are populated ONLY when read_member falls back to a full scan, so a
+    // correct fast read leaves them at -1. The FIRST read right after the scan is the
+    // regression guard: before the scan left current_file_ = -1, that read started at
+    // the trailing filemark and always fell back (the "alpha at block 0" quirk).
+    bool first = true;
     for (auto &m : ms) {
         if (!m.scanned) { check(false, (std::string("position not found for ") + m.name).c_str()); continue; }
         Fd out; uint64_t sz = 0;
-        bool ok = rtape.read_member(dtf, bf, m.block, m.offset, m.name, out, sz);
+        int64_t fb = -1, fo = -1;
+        bool ok = rtape.read_member(dtf, bf, m.block, m.offset, m.name, out, sz, &fb, &fo);
         std::vector<std::byte> got;
         if (ok && out.valid() && sz == m.content.size()) {
             got.resize(sz);
@@ -53,6 +59,11 @@ int main()
         check(ok && got == m.content,
               (std::string("read_member seek+content: ") + m.name +
                " @block " + std::to_string(m.block) + "+" + std::to_string(m.offset)).c_str());
+        if (first) {
+            check(fb == -1 && fo == -1,
+                  "first read after scan takes the fast path (no full-scan fallback)");
+            first = false;
+        }
     }
 
     // Self-heal: feed read_member a deliberately WRONG offset that points INTO a
