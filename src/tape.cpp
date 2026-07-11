@@ -245,14 +245,28 @@ namespace tapir
         return have_max && have_rem;
     }
 
-    // The SG_IO ioctl is issued on the -nst node itself: the Linux st driver routes
-    // SG_IO through scsi_ioctl(), which is why `sg_logs --page=0x31 /dev/nstN` and
-    // `stenc` work directly on the tape node. So no -sg device is needed here — and
-    // tapir could not use one anyway (it positions via st-only ioctls and streams tar
-    // through ::open on this same node; the -sg node has neither capability).
+    // Map the -nst by-id path to its -sg peer. The two by-id nodes name the same drive
+    // and differ only by suffix (…-nst / …-sg), so a suffix swap is exact. A raw
+    // /dev/nstN has no string peer → empty (capacity() then degrades gracefully).
+    std::string Tape::derive_sg_device(const std::string &nst)
+    {
+        const std::string suffix = "-nst";
+        if (nst.size() >= suffix.size() &&
+            nst.compare(nst.size() - suffix.size(), suffix.size(), suffix) == 0)
+            return nst.substr(0, nst.size() - suffix.size()) + "-sg";
+        return {};
+    }
+
+    // Issued on the peer -sg node, NOT the -nst node: the st driver requires
+    // CAP_SYS_RAWIO for SG_IO passthrough (EPERM for an unprivileged tape-group mount),
+    // whereas the sg driver's command filter allows LOG SENSE (a read-safe command)
+    // with only read access. Hardware-confirmed: SG_IO on -nst is EPERM here, on -sg it
+    // works. Verified with `sg_logs --page=0x31` on the -sg node.
     bool Tape::capacity(uint64_t &total_bytes, uint64_t &free_bytes)
     {
-        Fd fd(::open(dev_.c_str(), O_RDONLY));
+        if (sg_dev_.empty())
+            return false; // no -sg peer (e.g. a raw /dev/nstN device path)
+        Fd fd(::open(sg_dev_.c_str(), O_RDONLY));
         if (!fd.valid())
             return false;
 

@@ -50,8 +50,11 @@ namespace tapir
     public:
         // `device` is the no-rewind node (…-nst); `manifest_block_factor` is the
         // blocking factor (×512) used for the manifest tape files (the -b option).
+        // The peer -sg node — used for SG_IO commands the st node blocks unprivileged
+        // (capacity) — is derived from `device`; empty for raw /dev/nstN (SG_IO degrades).
         Tape(std::string device, int manifest_block_factor)
-            : dev_(std::move(device)), mbf_(manifest_block_factor) {}
+            : dev_(std::move(device)), mbf_(manifest_block_factor),
+              sg_dev_(derive_sg_device(dev_)) {}
 
         // When set, every tape operation (rewind, fsf/bsf, eod, opens, reads) is
         // logged to stderr — useful for the admin tools (mktapir) and debugging.
@@ -96,10 +99,10 @@ namespace tapir
         bool at_early_warning(int fd);
 
         // Total and remaining capacity of the loaded cartridge, in BYTES, from the
-        // drive's SCSI Tape Capacity log page (0x31) via LOG SENSE over SG_IO. Issued
-        // on the -nst node itself — the st driver passes SG_IO through, so no separate
-        // -sg device is needed (see the note at the definition). Returns false if the
-        // drive/tape does not provide the page; callers must degrade gracefully.
+        // drive's SCSI Tape Capacity log page (0x31) via LOG SENSE over SG_IO on the
+        // peer -sg node — the st (-nst) node rejects SG_IO without CAP_SYS_RAWIO, so an
+        // unprivileged mount must use -sg (derived in the ctor). Returns false if there
+        // is no -sg peer or the drive/tape lacks the page; callers degrade gracefully.
         bool capacity(uint64_t &total_bytes, uint64_t &free_bytes);
 
         // Read manifest.json from the latest manifest (the last tape file). Requires
@@ -206,6 +209,8 @@ namespace tapir
         bool seek_to(int tape_file, int64_t block_within_file);
         bool fsr(int64_t n); // MTFSR within the current tape file
         bool mt_status(struct mtget &g); // open dev_, MTIOCGET into g; false on error
+        // Map the -nst by-id path to its -sg peer (…-nst → …-sg); empty if not derivable.
+        static std::string derive_sg_device(const std::string &nst);
         bool write_tape_file(int block_factor, const std::function<bool(struct archive *)> &writer);
         // Write an optional data archive (skipped if null) at the CURRENT tape position
         // as `data_tape_file`, then the manifest as the next tape file. Shared body of
@@ -218,6 +223,7 @@ namespace tapir
 
         std::string dev_;
         int mbf_;
+        std::string sg_dev_; // peer -sg node for SG_IO (st node blocks it unprivileged); empty if none
         bool verbose_ = false;
         int current_file_ = -1; // tracked tape file number; -1 = unknown (avoids rewind when possible)
     };
