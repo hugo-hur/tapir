@@ -40,6 +40,7 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 static_assert(FUSE_USE_VERSION >= 30, "tapir requires the libfuse 3 API");
@@ -550,6 +551,36 @@ namespace
         return 0;
     }
 
+    // df/statvfs: used bytes + file count come from the index; total/free come from the
+    // drive's capacity log page. If the drive can't report capacity (no page 0x31, no
+    // tape), degrade to used-as-total with zero free rather than failing the call.
+    static int t_statfs(const char *, struct statvfs *st)
+    {
+        std::lock_guard<std::mutex> lk(g->mtx);
+        constexpr uint64_t unit = 1u << 20; // 1 MiB blocks (the capacity page's unit)
+        st->f_bsize = unit;
+        st->f_frsize = unit;
+        st->f_namemax = 255;
+
+        uint64_t used = 0, files = 0;
+        for (const auto &f : g->index.flat()) { used += f.size; ++files; }
+        st->f_files = files;
+        st->f_ffree = 0; // append-only: no free-inode notion
+
+        uint64_t total = 0, freeb = 0;
+        if (g->tape && g->tape->capacity(total, freeb))
+        {
+            st->f_blocks = total / unit;
+            st->f_bfree = st->f_bavail = freeb / unit;
+        }
+        else
+        {
+            st->f_blocks = (used + unit - 1) / unit; // round up to whole blocks
+            st->f_bfree = st->f_bavail = 0;
+        }
+        return 0;
+    }
+
     const struct fuse_operations tapir_ops = {
         .getattr  = t_getattr,
         .mkdir    = t_mkdir,
@@ -561,6 +592,7 @@ namespace
         .open     = t_open,
         .read     = t_read,
         .write    = t_write,
+        .statfs   = t_statfs,
         .release  = t_release,
         .fsync    = t_fsync,
         .readdir  = t_readdir,

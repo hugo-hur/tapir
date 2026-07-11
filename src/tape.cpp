@@ -9,8 +9,11 @@
 #include <cstdio>
 #include <vector>
 
+#include <algorithm>
 #include <cinttypes>
+#include <cstring>
 #include <fcntl.h>
+#include <scsi/sg.h>
 #include <sys/ioctl.h>
 #include <sys/mtio.h>
 #include <unistd.h>
@@ -200,6 +203,80 @@ namespace tapir
             std::fprintf(stderr, "  tape: end-of-data — %d file(s) on tape%s\n",
                          count, full ? ", tape is FULL" : "");
         return count;
+    }
+
+    // ── capacity (SCSI Tape Capacity log page 0x31) ─────────────────────────────────
+    bool parse_capacity_page(const std::byte *buf, std::size_t len,
+                             uint64_t &max_mib, uint64_t &remaining_mib)
+    {
+        const auto *b = reinterpret_cast<const unsigned char *>(buf);
+        if (len < 4 || (b[0] & 0x3f) != 0x31) // page-code (low 6 bits) must be 0x31
+            return false;
+        const std::size_t page_len = (static_cast<std::size_t>(b[2]) << 8) | b[3];
+        const std::size_t end = std::min(len, page_len + 4);
+        bool have_max = false, have_rem = false;
+        for (std::size_t i = 4; i + 4 <= end;)
+        {
+            const uint16_t code = (static_cast<uint16_t>(b[i]) << 8) | b[i + 1];
+            const std::size_t plen = b[i + 3]; // parameter value length
+            const std::size_t vstart = i + 4;
+            if (vstart + plen > end)
+                break;
+            uint64_t val = 0; // parameter value is big-endian
+            for (std::size_t k = 0; k < plen; ++k)
+                val = (val << 8) | b[vstart + k];
+            if (code == 0x0001) { remaining_mib = val; have_rem = true; }
+            else if (code == 0x0003) { max_mib = val; have_max = true; }
+            i = vstart + plen;
+        }
+        return have_max && have_rem;
+    }
+
+    // The SG_IO ioctl is issued on the -nst node itself: the Linux st driver routes
+    // SG_IO through scsi_ioctl(), which is why `sg_logs --page=0x31 /dev/nstN` and
+    // `stenc` work directly on the tape node. So no -sg device is needed here — and
+    // tapir could not use one anyway (it positions via st-only ioctls and streams tar
+    // through ::open on this same node; the -sg node has neither capability).
+    bool Tape::capacity(uint64_t &total_bytes, uint64_t &free_bytes)
+    {
+        Fd fd(::open(dev_.c_str(), O_RDONLY));
+        if (!fd.valid())
+            return false;
+
+        unsigned char cdb[10] = {0};
+        cdb[0] = 0x4D;        // LOG SENSE
+        cdb[2] = 0x40 | 0x31; // PC = 01b (current cumulative) in bits 7-6, page 0x31 in 5-0
+        unsigned char data[256] = {0};
+        cdb[7] = sizeof(data) >> 8; // allocation length (big-endian)
+        cdb[8] = sizeof(data) & 0xff;
+
+        unsigned char sense[32] = {0};
+        sg_io_hdr_t io{};
+        io.interface_id = 'S';
+        io.dxfer_direction = SG_DXFER_FROM_DEV;
+        io.cmd_len = sizeof(cdb);
+        io.mx_sb_len = sizeof(sense);
+        io.dxfer_len = sizeof(data);
+        io.dxferp = data;
+        io.cmdp = cdb;
+        io.sbp = sense;
+        io.timeout = 20000; // ms
+
+        if (ioctl(fd.get(), SG_IO, &io) < 0)
+            return false;
+        if ((io.info & SG_INFO_OK_MASK) != SG_INFO_OK)
+            return false; // check condition / transport error
+        const std::size_t got = sizeof(data) - io.resid;
+
+        uint64_t max_mib = 0, rem_mib = 0;
+        if (!parse_capacity_page(reinterpret_cast<const std::byte *>(data), got, max_mib, rem_mib))
+            return false;
+        total_bytes = max_mib << 20; // page reports MiB
+        free_bytes = rem_mib << 20;
+        if (verbose_)
+            std::fprintf(stderr, "  tape: capacity %" PRIu64 " MiB total, %" PRIu64 " MiB free\n",
+                         max_mib, rem_mib);
+        return true;
     }
 
     // ── reads ─────────────────────────────────────────────────────────────────────

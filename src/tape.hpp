@@ -25,6 +25,8 @@
 #include "raii.hpp"
 #include "tar_io.hpp"
 
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>
@@ -73,6 +75,13 @@ namespace tapir
         // on error) and sets `full` if the tape is at end-of-tape — i.e. there is
         // no room to append an index (e.g. a tar that spans onto another tape).
         int survey(bool &full);
+
+        // Total and remaining capacity of the loaded cartridge, in BYTES, from the
+        // drive's SCSI Tape Capacity log page (0x31) via LOG SENSE over SG_IO. Issued
+        // on the -nst node itself — the st driver passes SG_IO through, so no separate
+        // -sg device is needed (see the note at the definition). Returns false if the
+        // drive/tape does not provide the page; callers must degrade gracefully.
+        bool capacity(uint64_t &total_bytes, uint64_t &free_bytes);
 
         // Read manifest.json from the latest manifest (the last tape file). Requires
         // the tapir PAX magic xattr — rejects tape files that carry manifest.json
@@ -192,6 +201,14 @@ namespace tapir
         bool verbose_ = false;
         int current_file_ = -1; // tracked tape file number; -1 = unknown (avoids rewind when possible)
     };
+
+    // Parse a SCSI "Tape Capacity" log page (0x31) into the main-partition MAXIMUM and
+    // REMAINING capacities, in MiB (the page's native unit; Tape::capacity scales to
+    // bytes). Pure and free-standing so it is unit-testable without a drive — see
+    // test_capacity_page. Returns false if `buf` is not a valid page 0x31 or is missing
+    // either the maximum (param 0x0003) or remaining (param 0x0001) capacity parameter.
+    bool parse_capacity_page(const std::byte *buf, std::size_t len,
+                             uint64_t &max_mib, uint64_t &remaining_mib);
 
 } // namespace tapir
 

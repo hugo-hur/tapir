@@ -22,8 +22,8 @@ mktapir_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(JSON_CFLAGS) $(CRYPTO_CFLAGS)
 mktapir_LDADD    = libtapir.a $(LIBARCHIVE_LIBS) $(CRYPTO_LIBS)
 
 # Unit tests (make check)
-check_PROGRAMS   = test_security test_index test_cli test_block_offset test_tar_io test_seek_plan test_tape_seq test_tape_seek
-TESTS            = test_security test_index test_cli test_block_offset test_tar_io test_seek_plan test_tape_seq test_tape_seek \
+check_PROGRAMS   = test_security test_index test_cli test_block_offset test_tar_io test_seek_plan test_capacity_page test_tape_seq test_tape_seek
+TESTS            = test_security test_index test_cli test_block_offset test_tar_io test_seek_plan test_capacity_page test_tape_seq test_tape_seek \
                    test_tape_mount.sh test_tape_import.sh test_tape_append.sh \
                    test_tape_import_fix.sh test_tape_upgrade.sh
 
@@ -66,6 +66,11 @@ test_tar_io_LDADD    = libtapir.a $(LIBARCHIVE_LIBS) $(CRYPTO_LIBS)
 test_seek_plan_SOURCES  = test_seek_plan.cpp
 test_seek_plan_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(CRYPTO_CFLAGS)
 test_seek_plan_LDADD    = libtapir.a $(LIBARCHIVE_LIBS) $(CRYPTO_LIBS)
+
+# Pure unit test of the SCSI Tape Capacity log-page parser (statfs/df). No hardware.
+test_capacity_page_SOURCES  = test_capacity_page.cpp
+test_capacity_page_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(CRYPTO_CFLAGS)
+test_capacity_page_LDADD    = libtapir.a $(LIBARCHIVE_LIBS) $(CRYPTO_LIBS)
 
 # Optional hardware tests (share test_tape_common.hpp). Skip (exit 77) unless
 # TAPIR_TEST_DEVICE is set, e.g.:  TAPIR_TEST_DEVICE=/dev/nst0 make check
