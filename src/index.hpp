@@ -24,7 +24,7 @@
 namespace tapir
 {
 
-    struct WriteHandle; // FUSE-side write state (defined in tapir.cpp)
+    struct WriteHandle; // per-open-file write state (defined in tape_volume.hpp)
 
     // Bytes of a session-appended file, held until flushed to a new tape file.
     struct Staged

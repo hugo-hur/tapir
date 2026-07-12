@@ -1,13 +1,15 @@
 # Shared static library (like LTFS's libltfs) used by all the executables.
 noinst_LIBRARIES = libtapir.a
 libtapir_a_SOURCES = index.cpp tar_io.cpp tape.cpp security.cpp cli.cpp \
-                     index.hpp tar_io.hpp tape.hpp raii.hpp security.hpp cli.hpp
+                     writer.cpp writer_task.cpp tape_volume.cpp \
+                     index.hpp tar_io.hpp tape.hpp raii.hpp security.hpp cli.hpp \
+                     writer.hpp writer_task.hpp tape_volume.hpp
 libtapir_a_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(JSON_CFLAGS) $(CRYPTO_CFLAGS)
 
 bin_PROGRAMS = tapir tfsck mktapir
 
-# tapir: the FUSE mount (needs libfuse3)
-tapir_SOURCES  = tapir.cpp writer.cpp writer.hpp writer_task.cpp writer_task.hpp
+# tapir: the FUSE mount (needs libfuse3) — a thin adapter over TapeVolume in libtapir
+tapir_SOURCES  = tapir.cpp
 tapir_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(FUSE_CFLAGS) $(JSON_CFLAGS) $(CRYPTO_CFLAGS)
 tapir_LDADD    = libtapir.a $(LIBARCHIVE_LIBS) $(FUSE_LIBS) $(CRYPTO_LIBS)
 
