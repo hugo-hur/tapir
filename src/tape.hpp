@@ -25,11 +25,13 @@
 #include "raii.hpp"
 #include "tar_io.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 struct mtget; // <sys/mtio.h> — forward-declared to keep it out of this header
@@ -99,15 +101,27 @@ namespace tapir
         // the tape. Returns false on any query error.
         bool at_early_warning(int fd);
 
-        // Total and remaining capacity of the loaded cartridge, in BYTES, from the
-        // drive's SCSI Tape Capacity log page (0x31) via LOG SENSE over SG_IO on the
-        // peer -sg node — the st (-nst) node rejects SG_IO without CAP_SYS_RAWIO, so an
-        // unprivileged mount must use -sg (derived in the ctor). Never blocks and never
-        // interleaves the query into an active write stream: if io_mtx_ is held (the
-        // writer is streaming), the last-known value is served instead. Returns false
-        // only before the first successful query — no -sg peer, or the drive/tape lacks
-        // the page; callers degrade gracefully.
+        // NON-BLOCKING: total and remaining capacity of the loaded cartridge, in BYTES,
+        // from the drive's SCSI Tape Capacity log page (0x31) via LOG SENSE over SG_IO
+        // on the peer -sg node — the st (-nst) node rejects SG_IO without CAP_SYS_RAWIO,
+        // so an unprivileged mount must use -sg (derived in the ctor). Never blocks and
+        // never interleaves the query into an active write stream: if io_mtx_ is held
+        // (the writer is streaming), the last-known value is served instead, and a
+        // one-shot background refresh is kicked (see capacity_blocking) so the cache
+        // catches up as soon as the drive frees, without this or any later caller
+        // having to wait or poll for it. Returns false only before the first successful
+        // query ever — no -sg peer, or the drive/tape lacks the page; callers degrade
+        // gracefully.
         bool capacity(uint64_t &total_bytes, uint64_t &free_bytes);
+
+        // BLOCKING: waits for io_mtx_ (up to the duration of an in-progress member
+        // write), queries fresh, updates the shared cache, and returns that fresh
+        // value. This is the function capacity()'s background refresh runs; exposed
+        // here too for a caller that wants a guaranteed-current reading and can afford
+        // to wait — a synchronous tool (mktapir/tfsck) or a future explicit "capacity"
+        // command. Do NOT call from a FUSE dispatch thread: statfs must stay
+        // non-blocking, so t_statfs uses capacity(), never this.
+        bool capacity_blocking(uint64_t &total_bytes, uint64_t &free_bytes);
 
         // Held by the background writer around every drive-active write section
         // (EOD locate + open, member stream, close/manifest) so capacity() never
@@ -227,8 +241,18 @@ namespace tapir
         // Map the -nst by-id path to its -sg peer (…-nst → …-sg); empty if not derivable.
         static std::string derive_sg_device(const std::string &nst);
         // The raw LOG SENSE page-0x31 query on the -sg node (the pre-cache body of
-        // capacity()). Callers must know the drive is idle — see io_mtx_.
+        // capacity()/capacity_blocking()). Callers must hold io_mtx_ — either because
+        // they own it outright (capacity_blocking) or because a try-lock just
+        // succeeded (capacity()'s inline-refresh branch).
         bool query_capacity(uint64_t &total_bytes, uint64_t &free_bytes);
+        void store_capacity(uint64_t total_bytes, uint64_t free_bytes); // cap_mtx_ internally
+        bool load_capacity(uint64_t &total_bytes, uint64_t &free_bytes); // cap_mtx_ internally
+        // Fire-and-forget: if no background refresh is already in flight, spawns one
+        // (a jthread running capacity_blocking()) so the cache catches up once the
+        // drive frees, without capacity()'s caller waiting. No-op if one is already
+        // running — that one will pick up a current value; callers just keep serving
+        // the cache until it lands. Only called from capacity()'s try-lock-failed path.
+        void kick_background_refresh();
         bool write_tape_file(int block_factor, const std::function<bool(struct archive *)> &writer);
         // Write an optional data archive (skipped if null) at the CURRENT tape position
         // as `data_tape_file`, then the manifest as the next tape file. Shared body of
@@ -253,6 +277,17 @@ namespace tapir
         std::mutex cap_mtx_;
         uint64_t cap_total_ = 0, cap_free_ = 0; // last successful query, in bytes
         bool cap_valid_ = false;
+
+        // Background refresh kicked by capacity() when it finds the drive busy (see
+        // kick_background_refresh). At most one runs at a time — refreshing_ gates
+        // spawning a second; a later capacity() call that also finds the drive busy
+        // just no-ops here and keeps serving the cache. Declared LAST: members are
+        // destroyed in reverse declaration order, so ~Tape joins this thread (jthread's
+        // destructor is request_stop() + join()) before any member the thread's lambda
+        // touches (io_mtx_, cap_mtx_, cap_total_/cap_free_/cap_valid_, sg_dev_, …) is
+        // torn down — Tape is never destroyed while the thread still touches it.
+        std::atomic<bool> refreshing_{false};
+        std::jthread refresh_thread_;
     };
 
     // Parse a SCSI "Tape Capacity" log page (0x31) into the main-partition MAXIMUM and

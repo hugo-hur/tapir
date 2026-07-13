@@ -306,33 +306,84 @@ namespace tapir
         return true;
     }
 
-    // Refresh-if-idle, else serve last-known: the SG_IO query must never interleave
-    // into an active write stream (the drive would backhitch), so it only runs when
-    // io_mtx_ — held by the writer around every drive-active section — is free. A
-    // statfs during a streaming write therefore returns instantly with the value
-    // from before the stream started; it refreshes between members and after sync.
-    bool Tape::capacity(uint64_t &total_bytes, uint64_t &free_bytes)
+    void Tape::store_capacity(uint64_t total_bytes, uint64_t free_bytes)
     {
-        {
-            std::unique_lock<std::mutex> io(io_mtx_, std::try_to_lock);
-            if (io.owns_lock()) // drive idle → safe to query
-            {
-                uint64_t t = 0, f = 0;
-                if (query_capacity(t, f))
-                {
-                    std::lock_guard<std::mutex> lk(cap_mtx_);
-                    cap_total_ = t;
-                    cap_free_ = f;
-                    cap_valid_ = true;
-                }
-            } // else mid-stream → fall through to the cache
-        }
+        std::lock_guard<std::mutex> lk(cap_mtx_);
+        cap_total_ = total_bytes;
+        cap_free_ = free_bytes;
+        cap_valid_ = true;
+    }
+
+    bool Tape::load_capacity(uint64_t &total_bytes, uint64_t &free_bytes)
+    {
         std::lock_guard<std::mutex> lk(cap_mtx_);
         if (!cap_valid_)
             return false; // never had a value (no -sg peer, or no page 0x31)
         total_bytes = cap_total_;
         free_bytes = cap_free_;
         return true;
+    }
+
+    // BLOCKING: wait for the drive (up to one member's worth of streaming), query
+    // fresh, and update the cache. Shared by capacity()'s background refresh and any
+    // caller willing to wait — see the header comment for who that should be.
+    bool Tape::capacity_blocking(uint64_t &total_bytes, uint64_t &free_bytes)
+    {
+        {
+            std::unique_lock<std::mutex> io(io_mtx_); // blocks until the writer releases it
+            uint64_t t = 0, f = 0;
+            if (query_capacity(t, f))
+                store_capacity(t, f);
+        }
+        return load_capacity(total_bytes, free_bytes);
+    }
+
+    // Spawns a single jthread running capacity_blocking(), unless one is already in
+    // flight (refreshing_ gates that). The kicking capacity() call does not wait on
+    // it — it already returned the cached value before this runs.
+    void Tape::kick_background_refresh()
+    {
+        bool expected = false;
+        if (!refreshing_.compare_exchange_strong(expected, true))
+            return; // a refresh is already in flight; it will land a fresh value soon
+        // Reassigning a joinable jthread requests-stop then joins the previous one
+        // first (jthread::operator=) — by construction that previous thread had
+        // already cleared refreshing_ and returned, so this join is immediate, not a
+        // second wait on the drive.
+        refresh_thread_ = std::jthread([this](std::stop_token)
+        {
+            uint64_t t = 0, f = 0;
+            if (capacity_blocking(t, f))
+                std::fprintf(stderr, "tapir: background capacity refresh: %" PRIu64 " MiB free\n",
+                             f >> 20);
+            refreshing_.store(false);
+        });
+    }
+
+    // NON-BLOCKING: refresh-if-idle, else serve last-known + kick a background
+    // refresh. The SG_IO query must never interleave into an active write stream (the
+    // drive would backhitch), so it only runs inline when io_mtx_ — held by the writer
+    // around every drive-active section — is free. When busy, this returns instantly
+    // with the value from before the stream started, and schedules a one-shot refresh
+    // (capacity_blocking, on its own thread) so the cache catches up as soon as the
+    // drive frees rather than waiting for some later capacity() call to happen to land
+    // at an idle moment.
+    bool Tape::capacity(uint64_t &total_bytes, uint64_t &free_bytes)
+    {
+        {
+            std::unique_lock<std::mutex> io(io_mtx_, std::try_to_lock);
+            if (io.owns_lock()) // drive idle → safe to query inline
+            {
+                uint64_t t = 0, f = 0;
+                if (query_capacity(t, f))
+                    store_capacity(t, f);
+            }
+            else
+            {
+                kick_background_refresh(); // drive busy → catch up off this thread
+            }
+        }
+        return load_capacity(total_bytes, free_bytes);
     }
 
     // ── reads ─────────────────────────────────────────────────────────────────────
