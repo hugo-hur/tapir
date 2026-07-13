@@ -262,7 +262,7 @@ namespace tapir
     // whereas the sg driver's command filter allows LOG SENSE (a read-safe command)
     // with only read access. Hardware-confirmed: SG_IO on -nst is EPERM here, on -sg it
     // works. Verified with `sg_logs --page=0x31` on the -sg node.
-    bool Tape::capacity(uint64_t &total_bytes, uint64_t &free_bytes)
+    bool Tape::query_capacity(uint64_t &total_bytes, uint64_t &free_bytes)
     {
         if (sg_dev_.empty())
             return false; // no -sg peer (e.g. a raw /dev/nstN device path)
@@ -303,6 +303,35 @@ namespace tapir
         if (verbose_)
             std::fprintf(stderr, "  tape: capacity %" PRIu64 " MiB total, %" PRIu64 " MiB free\n",
                          max_mib, rem_mib);
+        return true;
+    }
+
+    // Refresh-if-idle, else serve last-known: the SG_IO query must never interleave
+    // into an active write stream (the drive would backhitch), so it only runs when
+    // io_mtx_ — held by the writer around every drive-active section — is free. A
+    // statfs during a streaming write therefore returns instantly with the value
+    // from before the stream started; it refreshes between members and after sync.
+    bool Tape::capacity(uint64_t &total_bytes, uint64_t &free_bytes)
+    {
+        {
+            std::unique_lock<std::mutex> io(io_mtx_, std::try_to_lock);
+            if (io.owns_lock()) // drive idle → safe to query
+            {
+                uint64_t t = 0, f = 0;
+                if (query_capacity(t, f))
+                {
+                    std::lock_guard<std::mutex> lk(cap_mtx_);
+                    cap_total_ = t;
+                    cap_free_ = f;
+                    cap_valid_ = true;
+                }
+            } // else mid-stream → fall through to the cache
+        }
+        std::lock_guard<std::mutex> lk(cap_mtx_);
+        if (!cap_valid_)
+            return false; // never had a value (no -sg peer, or no page 0x31)
+        total_bytes = cap_total_;
+        free_bytes = cap_free_;
         return true;
     }
 

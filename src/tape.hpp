@@ -28,6 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -101,9 +102,23 @@ namespace tapir
         // Total and remaining capacity of the loaded cartridge, in BYTES, from the
         // drive's SCSI Tape Capacity log page (0x31) via LOG SENSE over SG_IO on the
         // peer -sg node — the st (-nst) node rejects SG_IO without CAP_SYS_RAWIO, so an
-        // unprivileged mount must use -sg (derived in the ctor). Returns false if there
-        // is no -sg peer or the drive/tape lacks the page; callers degrade gracefully.
+        // unprivileged mount must use -sg (derived in the ctor). Never blocks and never
+        // interleaves the query into an active write stream: if io_mtx_ is held (the
+        // writer is streaming), the last-known value is served instead. Returns false
+        // only before the first successful query — no -sg peer, or the drive/tape lacks
+        // the page; callers degrade gracefully.
         bool capacity(uint64_t &total_bytes, uint64_t &free_bytes);
+
+        // Held by the background writer around every drive-active write section
+        // (EOD locate + open, member stream, close/manifest) so capacity() never
+        // interleaves a LOG SENSE into an active stream — the drive would have to
+        // pause and reposition (backhitch). Lock order: io_mtx_ may be held while
+        // acquiring the writer's state mutex (SyncTask does), NEVER the reverse —
+        // in particular do not wrap read_member in io_lock(): reads run under the
+        // session mutex (ABBA deadlock with SyncTask) and don't need it anyway, as
+        // the st node is single-open, so reads are already excluded from an open
+        // write; only the -sg passthrough can sneak in, which is what this stops.
+        std::unique_lock<std::mutex> io_lock() { return std::unique_lock<std::mutex>(io_mtx_); }
 
         // Read manifest.json from the latest manifest (the last tape file). Requires
         // the tapir PAX magic xattr — rejects tape files that carry manifest.json
@@ -211,6 +226,9 @@ namespace tapir
         bool mt_status(struct mtget &g); // open dev_, MTIOCGET into g; false on error
         // Map the -nst by-id path to its -sg peer (…-nst → …-sg); empty if not derivable.
         static std::string derive_sg_device(const std::string &nst);
+        // The raw LOG SENSE page-0x31 query on the -sg node (the pre-cache body of
+        // capacity()). Callers must know the drive is idle — see io_mtx_.
+        bool query_capacity(uint64_t &total_bytes, uint64_t &free_bytes);
         bool write_tape_file(int block_factor, const std::function<bool(struct archive *)> &writer);
         // Write an optional data archive (skipped if null) at the CURRENT tape position
         // as `data_tape_file`, then the manifest as the next tape file. Shared body of
@@ -226,6 +244,15 @@ namespace tapir
         std::string sg_dev_; // peer -sg node for SG_IO (st node blocks it unprivileged); empty if none
         bool verbose_ = false;
         int current_file_ = -1; // tracked tape file number; -1 = unknown (avoids rewind when possible)
+
+        // Drive-active guard + last-known capacity cache (see io_lock()/capacity()).
+        // io_mtx_ is held for the duration of a streaming write; capacity() only
+        // try-locks it, serving the cache when the drive is busy. cap_mtx_ guards the
+        // cached values themselves (statfs may be called from several FUSE threads).
+        std::mutex io_mtx_;
+        std::mutex cap_mtx_;
+        uint64_t cap_total_ = 0, cap_free_ = 0; // last successful query, in bytes
+        bool cap_valid_ = false;
     };
 
     // Parse a SCSI "Tape Capacity" log page (0x31) into the main-partition MAXIMUM and

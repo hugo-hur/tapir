@@ -463,6 +463,17 @@ int main(int argc, char **argv)
 
     std::fprintf(stderr, "tapir: mounted %s -- volume %s, generation %llu, %zu file(s)\n",
                  device.c_str(), vuuid.c_str(), gen, nfiles);
+
+    // Prime the drive-capacity cache while the drive is idle (pre-fork): a df that
+    // lands mid-write is then served this value instead of the degraded used-as-total
+    // fallback. The cache is plain data, so it survives fuse_main's daemonize fork
+    // (unlike the WriterThread, which must start after it — see t_init).
+    uint64_t cap_total = 0, cap_free = 0;
+    if (vol.capacity(cap_total, cap_free))
+        std::fprintf(stderr, "tapir: capacity %llu MiB total, %llu MiB free\n",
+                     static_cast<unsigned long long>(cap_total >> 20),
+                     static_cast<unsigned long long>(cap_free >> 20));
+
     if (slow_reads > 0)
         std::fprintf(stderr,
                      "tapir: NOTE: %d file(s) lack a within-block offset — reads of them use a\n"

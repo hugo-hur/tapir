@@ -12,8 +12,10 @@
 // Thread-safety: the read/write/sync "verb" methods lock the session mutex
 // internally; read-only metadata (getattr/readdir/statfs) and the pure-index
 // mutations the adapter keeps run under locked(). capacity() takes no session lock
-// (it is an independent SG_IO query on the -sg node). Callers must NOT call a verb
-// method from inside a locked() callback (the mutex is not recursive).
+// (it is an independent SG_IO query on the -sg node) and never blocks on the drive —
+// Tape serves the last-known value while the writer streams (see Tape::io_lock).
+// Callers must NOT call a verb method from inside a locked() callback (the mutex is
+// not recursive).
 
 #ifndef TAPIR_TAPE_VOLUME_HPP
 #define TAPIR_TAPE_VOLUME_HPP
@@ -83,6 +85,8 @@ namespace tapir
         int rename(const char *from, const char *to);
 
         // Drive capacity (SG_IO on the -sg node). No session lock — independent query.
+        // Never blocks on the drive: while the writer is streaming, Tape serves the
+        // last-known value instead of interleaving a LOG SENSE into the stream.
         bool capacity(uint64_t &total_bytes, uint64_t &free_bytes);
 
         const std::string &manifest_json() const { return manifest_json_; } // set once at load()

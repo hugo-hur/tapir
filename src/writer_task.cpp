@@ -41,8 +41,11 @@ namespace tapir
         ArchiveWritePtr ar;
         Fd fd;
         int tape_file = -1;
-        if (!w.tape_.open_write_at_eod(w.block_factor_, ar, fd, tape_file))
-            return false;
+        {
+            auto io = w.tape_.io_lock(); // drive-active: EOD locate + open
+            if (!w.tape_.open_write_at_eod(w.block_factor_, ar, fd, tape_file))
+                return false;
+        }
         w.open_write_.emplace(WriterThread::OpenWrite{std::move(fd), std::move(ar), tape_file});
         return true;
     }
@@ -109,7 +112,14 @@ namespace tapir
             const int64_t bsize = static_cast<int64_t>(block_factor(w)) * 512;
             OutFile of{path_, data_->fd.get(), data_->size, mtime_, node_->mode};
             int64_t blk = -1, off = -1;
-            const bool ok = tar_write_file(ow->ar.get(), of, bsize, blk, off);
+            bool ok;
+            {
+                // Hold the drive-I/O lock for the stream so a concurrent statfs
+                // capacity query cannot interleave a LOG SENSE into it (backhitch);
+                // released before state_mtx below (io -> state ordering, no nesting).
+                auto io = tape(w).io_lock();
+                ok = tar_write_file(ow->ar.get(), of, bsize, blk, off);
+            }
 
             std::lock_guard<std::mutex> gl(state_mtx(w));
             if (ok) {
@@ -146,6 +156,13 @@ namespace tapir
 
         void SyncTask::run(WriterThread &w)
         {
+            // Drive-active from the tape-file close through the manifest write: hold
+            // the drive-I/O lock across both so a statfs capacity query cannot
+            // interleave. This is the one io -> state nesting (the manifest callback
+            // below takes state_mtx while io is held) — the ordering io_lock()
+            // documents; nothing acquires them in the reverse order.
+            auto io = tape(w).io_lock();
+
             // Close the open tape file before writing the manifest. All prior
             // WriteMemberTask runs have already completed (queue is FIFO).
             // archive_write_close writes end-of-archive blocks; resetting open_write_
