@@ -1,0 +1,318 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Copyright (C) 2026 Hugo Hurskainen
+
+// card.hpp — the two smart cards of tapir's encrypted format, as interfaces.
+//
+// The design splits a service provider from its client:
+//
+//   * The provider's ISSUER CARD sits in a reader on the writer. It can start
+//     tapes, certify write sessions and close tapes by signing, and it holds the
+//     client's list of public keys. It cannot decrypt anything.
+//   * The client's OPENING CARDS each hold a hybrid key pair made inside the card.
+//     One of them is needed to restore a tape; none is needed to write one.
+//
+// A card is a sealed box: its secrets never leave it, and the outside world sees
+// only public keys and the answers to the commands below. Both interfaces are
+// deliberately small and know nothing about tar, manifests or the hybrid
+// combiner, so the on-tape format can change without replacing issued cards.
+//
+// SoftIssuerCard and SoftOpeningCard are in-memory software implementations of
+// the same commands with the same rules (PIN gate, signature supply, session
+// counters). They exist so that the whole write/verify/restore pipeline can be
+// developed and tested without hardware. They are not a security boundary: their
+// keys live in this process. A card reached over PC/SC will be a third
+// implementation of the same interfaces.
+//
+// None of these classes is thread-safe; a card answers one command at a time.
+
+#ifndef TAPIR_CARD_HPP
+#define TAPIR_CARD_HPP
+
+#include "crypto.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace tapir::security
+{
+    using Hash = std::array<std::byte, kHashSize>;
+
+    inline constexpr std::size_t kTapeUuidSize = 16;
+    using TapeUuid = std::array<std::byte, kTapeUuidSize>;
+
+    // Wrong PIN entries a card accepts before it blocks the PIN (as a Java Card OwnerPIN does).
+    inline constexpr std::uint8_t kCardPinTries = 3;
+
+    // ── errors ───────────────────────────────────────────────────────────────────
+    // Why a card refused a command. A real card reports these as status words.
+    enum class CardStatus
+    {
+        NotInitialised,     // the card has no keys yet
+        AlreadyInitialised, // keys exist; replacing them is a separate, undecided procedure
+        PinRequired,        // the command needs a successful Login first
+        WrongPin,
+        PinBlocked,         // too many wrong PINs
+        NoKeyList,          // issuer card: no client key list loaded
+        SupplyExhausted,    // issuer card: the signing key has no signatures left
+        UnknownTape,        // issuer card: it never started a tape with this UUID
+        TapeFinished,       // issuer card: the tape was closed with Finish
+        UnwrapLimitReached, // opening card: its lifetime number of unwraps is used up
+        InvalidArgument,    // e.g. a P-521 point that is not on the curve
+    };
+
+    class CardError : public std::runtime_error
+    {
+    public:
+        CardError(CardStatus status, const std::string &what) : std::runtime_error(what), status_(status) {}
+        CardStatus status() const noexcept { return status_; }
+
+    private:
+        CardStatus status_;
+    };
+
+    // ── issuer card signatures ───────────────────────────────────────────────────
+    //
+    // The real issuer applet will sign with a stateful hash-based scheme (still to
+    // be chosen and measured on the card). What matters to the format is fixed
+    // already: a key can make only a set number of signatures, and every signature
+    // carries its running number, so the order of everything a card signed is
+    // public. The scheme itself is a tagged choice so a tape says which one it uses.
+    enum class CardSignatureScheme : std::uint8_t
+    {
+        // Software card only: SLH-DSA-SHA2-256s over
+        // "tapir/v2/card-sig" ‖ 0 ‖ number ‖ message. Development and tests.
+        SoftSlhDsaSha2_256s = 1,
+        // The card's hash-based scheme gets the next number when it is chosen.
+    };
+
+    struct IssuerPublicKey
+    {
+        CardSignatureScheme scheme{};
+        std::vector<std::byte> key;
+        friend bool operator==(const IssuerPublicKey &, const IssuerPublicKey &) = default;
+    };
+
+    struct CardSignature
+    {
+        std::uint32_t number = 0; // position in the key's supply, counted from 0
+        std::vector<std::byte> bytes;
+        friend bool operator==(const CardSignature &, const CardSignature &) = default;
+    };
+
+    // What the provider publishes: one fingerprint per issuer card. A verifier takes
+    // the public key from the tape and trusts it because its fingerprint is listed.
+    Hash IssuerFingerprint(const IssuerPublicKey &key);
+
+    // False for a wrong signature, message, number or key, and for an unknown scheme.
+    [[nodiscard]] bool VerifyCardSignature(const IssuerPublicKey &key, std::span<const std::byte> message,
+                                           const CardSignature &signature);
+
+    // ── what the issuer card signs ───────────────────────────────────────────────
+    // The exact bytes, shared by cards and verifiers (rules in byte_writer.hpp).
+
+    // SHA-256 of a hybrid public key (ML-KEM part, then P-521 part): the short name
+    // of an opening card or of a tape's key.
+    Hash HybridPublicHash(const HybridPublicKey &key);
+
+    // SHA-256 over the client's whole key list, in order.
+    Hash KeyListHash(std::span<const HybridPublicKey> key_list);
+
+    // Tape start: "tapir/v2/genesis" ‖ uuid ‖ H(key list) ‖ H(tape public key and wraps).
+    std::vector<std::byte> GenesisMessage(const TapeUuid &uuid, const Hash &key_list_hash,
+                                          const Hash &tape_keys_hash);
+
+    // One write session: "tapir/v2/session-key" ‖ uuid ‖ generation ‖ H(s_pub) ‖ prev.
+    // `prev` is the hash of the statement this session continues from.
+    std::vector<std::byte> SessionCertMessage(const TapeUuid &uuid, std::uint64_t generation,
+                                              const Hash &session_key_hash, const Hash &prev);
+
+    // Tape closed: "tapir/v2/final" ‖ uuid ‖ hash of the last statement.
+    std::vector<std::byte> FinalMessage(const TapeUuid &uuid, const Hash &final_hash);
+
+    // ── the issuer card ──────────────────────────────────────────────────────────
+    class IssuerCard
+    {
+    public:
+        virtual ~IssuerCard() = default;
+
+        // ·· no PIN: these work whenever the card is plugged in ··
+
+        virtual IssuerPublicKey PublicKey() = 0;
+        // The client's opening-card public keys, as loaded by the provider.
+        virtual std::vector<HybridPublicKey> KeyList() = 0;
+        // Signatures the key can still make. Each NewTape, BeginSession and Finish uses one.
+        virtual std::uint32_t Remaining() = 0;
+
+        // The card's own record of every tape it started.
+        struct LedgerEntry
+        {
+            TapeUuid uuid{};
+            std::uint64_t sessions = 0; // sessions certified so far
+            bool finished = false;
+        };
+        virtual std::vector<LedgerEntry> Ledger() = 0;
+
+        // Start a tape. The card picks the UUID, so nobody can start the same tape
+        // twice, and signs GenesisMessage(uuid, H(its key list), tape_keys_hash).
+        struct NewTapeResult
+        {
+            TapeUuid uuid{};
+            CardSignature genesis_signature;
+        };
+        virtual NewTapeResult NewTape(const Hash &tape_keys_hash) = 0;
+
+        // Certify the signing key of one write session. The card numbers the
+        // sessions of each tape itself (the first is 1) and never certifies the
+        // same number twice, so two competing continuations of a tape cannot both
+        // verify. Also returns the tape's name-tag key,
+        // HMAC(card secret, "tapir/v2/name" ‖ uuid), for the writer's memory only.
+        struct SessionGrant
+        {
+            std::uint64_t generation = 0;
+            CardSignature certificate; // over SessionCertMessage(...)
+            SecureBytes<kKeySize> name_key;
+        };
+        virtual SessionGrant BeginSession(const TapeUuid &uuid, const Hash &session_key_hash,
+                                          const Hash &prev) = 0;
+
+        // Close a tape for good: signs FinalMessage and refuses further sessions.
+        virtual CardSignature Finish(const TapeUuid &uuid, const Hash &final_hash) = 0;
+
+        // ·· administration: only after Login ··
+
+        virtual void Login(std::string_view admin_pin) = 0;
+        virtual void Logout() = 0;
+        // Make the signing key and the card secret inside the card. Once.
+        virtual IssuerPublicKey GenerateKeys() = 0;
+        // Replace the client's key list. Affects tapes started afterwards only.
+        virtual void LoadKeyList(std::span<const HybridPublicKey> key_list) = 0;
+    };
+
+    // ── an opening card ──────────────────────────────────────────────────────────
+    //
+    // After its PIN the card answers two generic questions with its two private
+    // keys and returns the raw shared secrets. The caller combines them with
+    // HybridCombine(); the card knows nothing about tapir.
+    class OpeningCard
+    {
+    public:
+        virtual ~OpeningCard() = default;
+
+        // ·· no PIN ··
+        virtual HybridPublicKey PublicKey() = 0;
+        // ML-KEM decapsulations the card will still do in its lifetime. The limit
+        // exists because the ML-KEM half runs as applet code, which the chip does
+        // not protect against power analysis; such attacks need many runs.
+        virtual std::uint32_t UnwrapsRemaining() = 0;
+
+        // ·· after Login ··
+        virtual void Login(std::string_view pin) = 0;
+        virtual void Logout() = 0;
+        // P-521 key agreement with the given point; the X coordinate. The card
+        // must refuse a point that is not on the curve (InvalidArgument).
+        virtual SecureBytes<kP521SharedSize> P521Agree(std::span<const std::byte, kP521PublicSize> point) = 0;
+        // ML-KEM-1024 decapsulation. Never reports a bad ciphertext (FIPS 203).
+        virtual SecureBytes<kMlKemSharedSize>
+        MlKemDecaps(std::span<const std::byte, kMlKemCiphertextSize> ciphertext) = 0;
+    };
+
+    // ── software cards (development and tests; keys live in this process) ────────
+
+    namespace detail
+    {
+        // PIN with a retry counter, as a card keeps it.
+        class CardPin
+        {
+        public:
+            explicit CardPin(std::string_view pin);
+            // Throws CardError(WrongPin | PinBlocked). A correct PIN restores the tries.
+            void Verify(std::string_view pin);
+            void Require() const; // throws CardError(PinRequired) unless verified
+            void Reset() noexcept { verified_ = false; }
+            std::uint8_t tries_left() const noexcept { return tries_left_; }
+
+        private:
+            Hash pin_hash_;
+            std::uint8_t tries_left_ = kCardPinTries;
+            bool verified_ = false;
+        };
+    }
+
+    class SoftIssuerCard final : public IssuerCard
+    {
+    public:
+        // A personalised but empty card: PIN set, no keys, no key list.
+        // `supply` is the number of signatures its key will be able to make.
+        SoftIssuerCard(std::string_view admin_pin, std::uint32_t supply);
+
+        IssuerPublicKey PublicKey() override;
+        std::vector<HybridPublicKey> KeyList() override;
+        std::uint32_t Remaining() override;
+        std::vector<LedgerEntry> Ledger() override;
+        NewTapeResult NewTape(const Hash &tape_keys_hash) override;
+        SessionGrant BeginSession(const TapeUuid &uuid, const Hash &session_key_hash, const Hash &prev) override;
+        CardSignature Finish(const TapeUuid &uuid, const Hash &final_hash) override;
+
+        void Login(std::string_view admin_pin) override;
+        void Logout() override;
+        IssuerPublicKey GenerateKeys() override;
+        void LoadKeyList(std::span<const HybridPublicKey> key_list) override;
+
+    private:
+        struct Keys
+        {
+            SlhDsaKeyPair signer;
+            SecureBytes<kKeySize> card_secret; // parent of every tape's name-tag key
+        };
+        struct TapeState
+        {
+            std::uint64_t sessions = 0;
+            bool finished = false;
+        };
+
+        const Keys &RequireKeys() const;
+        TapeState &RequireOpenTape(const TapeUuid &uuid);
+        // Takes the next number from the supply, then signs. The number is spent
+        // even if signing fails afterwards: a stateful scheme must never reuse one.
+        CardSignature Sign(std::span<const std::byte> message);
+
+        detail::CardPin pin_;
+        std::uint32_t supply_;
+        std::uint32_t next_number_ = 0;
+        std::optional<Keys> keys_;
+        std::vector<HybridPublicKey> key_list_;
+        std::map<TapeUuid, TapeState> tapes_;
+        std::vector<TapeUuid> tape_order_; // ledger order = order of creation
+    };
+
+    class SoftOpeningCard final : public OpeningCard
+    {
+    public:
+        // Generates its hybrid key pair "inside". `unwrap_limit` is the lifetime
+        // number of ML-KEM decapsulations.
+        SoftOpeningCard(std::string_view pin, std::uint32_t unwrap_limit);
+
+        HybridPublicKey PublicKey() override;
+        std::uint32_t UnwrapsRemaining() override;
+        void Login(std::string_view pin) override;
+        void Logout() override;
+        SecureBytes<kP521SharedSize> P521Agree(std::span<const std::byte, kP521PublicSize> point) override;
+        SecureBytes<kMlKemSharedSize> MlKemDecaps(std::span<const std::byte, kMlKemCiphertextSize> ciphertext) override;
+
+    private:
+        detail::CardPin pin_;
+        HybridKeyPair keys_;
+        std::uint32_t unwraps_left_;
+    };
+
+} // namespace tapir::security
+
+#endif // TAPIR_CARD_HPP

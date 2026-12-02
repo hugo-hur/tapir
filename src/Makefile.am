@@ -6,9 +6,11 @@ libtapir_a_SOURCES = index.cpp tar_io.cpp tape.cpp security.cpp cli.cpp \
                      writer.hpp writer_task.hpp tape_volume.hpp
 libtapir_a_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(JSON_CFLAGS) $(CRYPTO_CFLAGS)
 
-# Encryption primitives (crypto.cpp) need OpenSSL >= 3.5; see configure --enable-encryption.
+# The encryption code (primitives, card interfaces, tape keys) needs OpenSSL >= 3.5;
+# see configure --enable-encryption.
 if TAPIR_ENCRYPTION
-libtapir_a_SOURCES += crypto.cpp crypto.hpp
+libtapir_a_SOURCES += crypto.cpp crypto.hpp card.cpp card.hpp tape_keys.cpp tape_keys.hpp \
+                      byte_writer.hpp
 endif
 
 bin_PROGRAMS = tapir tfsck mktapir
@@ -56,6 +58,14 @@ TESTS          += test_crypto
 test_crypto_SOURCES  = test_crypto.cpp test_vectors_composite_kem.hpp
 test_crypto_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(CRYPTO_CFLAGS)
 test_crypto_LDADD    = libtapir.a $(CRYPTO_LIBS)
+
+# The card interfaces and the tape-key layer, driven through the software cards:
+# tape start, write sessions, public verification and restore, with no hardware.
+check_PROGRAMS += test_card
+TESTS          += test_card
+test_card_SOURCES  = test_card.cpp
+test_card_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(CRYPTO_CFLAGS)
+test_card_LDADD    = libtapir.a $(CRYPTO_LIBS)
 endif
 
 test_security_SOURCES  = test_security.cpp

@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Copyright (C) 2026 Hugo Hurskainen
+
+#include "card.hpp"
+
+#include "byte_writer.hpp"
+
+#include <algorithm>
+#include <utility>
+
+namespace tapir::security
+{
+    namespace
+    {
+        constexpr std::string_view kCardSigLabel = "tapir/v2/card-sig";
+
+        // The bytes a software card actually signs: the running number is part of
+        // the signed message, which stands in for a hash-based scheme where the
+        // number is part of the signature itself.
+        std::vector<std::byte> SoftSignedBytes(std::uint32_t number, std::span<const std::byte> message)
+        {
+            ByteWriter w(kCardSigLabel.size() + 1 + 4 + message.size());
+            w.Label(kCardSigLabel).U32(number).Bytes(message);
+            return w.Take();
+        }
+
+        // A random (version 4) UUID.
+        TapeUuid RandomUuid()
+        {
+            TapeUuid u;
+            RandomBytes(u);
+            u[6] = (u[6] & std::byte{0x0f}) | std::byte{0x40};
+            u[8] = (u[8] & std::byte{0x3f}) | std::byte{0x80};
+            return u;
+        }
+    } // namespace
+
+    // ── public keys, fingerprints, signed messages ───────────────────────────────
+
+    Hash IssuerFingerprint(const IssuerPublicKey &key)
+    {
+        ByteWriter w;
+        w.Label("tapir/v2/issuer-key").Bytes(std::array{static_cast<std::byte>(key.scheme)}).Bytes(key.key);
+        return Sha256Of(w.View());
+    }
+
+    bool VerifyCardSignature(const IssuerPublicKey &key, std::span<const std::byte> message,
+                             const CardSignature &signature)
+    {
+        switch (key.scheme)
+        {
+        case CardSignatureScheme::SoftSlhDsaSha2_256s:
+        {
+            if (key.key.size() != kSlhDsaPublicSize)
+                return false;
+            const auto signed_bytes = SoftSignedBytes(signature.number, message);
+            return SlhDsaVerify(std::span<const std::byte, kSlhDsaPublicSize>(key.key), signed_bytes,
+                                signature.bytes);
+        }
+        }
+        return false; // a scheme this build does not know
+    }
+
+    Hash HybridPublicHash(const HybridPublicKey &key)
+    {
+        ByteWriter w(kMlKemPublicSize + kP521PublicSize);
+        w.Bytes(key.mlkem).Bytes(key.p521);
+        return Sha256Of(w.View());
+    }
+
+    Hash KeyListHash(std::span<const HybridPublicKey> key_list)
+    {
+        ByteWriter w(32 + key_list.size() * (kMlKemPublicSize + kP521PublicSize));
+        w.Label("tapir/v2/key-list").U32(static_cast<std::uint32_t>(key_list.size()));
+        for (const HybridPublicKey &k : key_list)
+            w.Bytes(k.mlkem).Bytes(k.p521);
+        return Sha256Of(w.View());
+    }
+
+    std::vector<std::byte> GenesisMessage(const TapeUuid &uuid, const Hash &key_list_hash, const Hash &tape_keys_hash)
+    {
+        ByteWriter w;
+        w.Label("tapir/v2/genesis").Bytes(uuid).Bytes(key_list_hash).Bytes(tape_keys_hash);
+        return w.Take();
+    }
+
+    std::vector<std::byte> SessionCertMessage(const TapeUuid &uuid, std::uint64_t generation,
+                                              const Hash &session_key_hash, const Hash &prev)
+    {
+        ByteWriter w;
+        w.Label("tapir/v2/session-key").Bytes(uuid).U64(generation).Bytes(session_key_hash).Bytes(prev);
+        return w.Take();
+    }
+
+    std::vector<std::byte> FinalMessage(const TapeUuid &uuid, const Hash &final_hash)
+    {
+        ByteWriter w;
+        w.Label("tapir/v2/final").Bytes(uuid).Bytes(final_hash);
+        return w.Take();
+    }
+
+    // ── PIN ──────────────────────────────────────────────────────────────────────
+
+    detail::CardPin::CardPin(std::string_view pin) : pin_hash_(Sha256Of(AsBytes(pin)))
+    {
+        if (pin.empty())
+            throw std::invalid_argument("a card PIN must not be empty");
+    }
+
+    void detail::CardPin::Verify(std::string_view pin)
+    {
+        if (tries_left_ == 0)
+            throw CardError(CardStatus::PinBlocked, "card: the PIN is blocked");
+        const Hash given = Sha256Of(AsBytes(pin));
+        if (ConstantTimeEqual(given, pin_hash_))
+        {
+            tries_left_ = kCardPinTries;
+            verified_ = true;
+            return;
+        }
+        verified_ = false;
+        --tries_left_;
+        if (tries_left_ == 0)
+            throw CardError(CardStatus::PinBlocked, "card: wrong PIN, the PIN is now blocked");
+        throw CardError(CardStatus::WrongPin,
+                        "card: wrong PIN, " + std::to_string(tries_left_) + " tries left");
+    }
+
+    void detail::CardPin::Require() const
+    {
+        if (!verified_)
+            throw CardError(CardStatus::PinRequired, "card: this command needs the PIN first");
+    }
+
+    // ── software issuer card ─────────────────────────────────────────────────────
+
+    SoftIssuerCard::SoftIssuerCard(std::string_view admin_pin, std::uint32_t supply) : pin_(admin_pin), supply_(supply)
+    {
+    }
+
+    const SoftIssuerCard::Keys &SoftIssuerCard::RequireKeys() const
+    {
+        if (!keys_)
+            throw CardError(CardStatus::NotInitialised, "issuer card: no keys generated yet");
+        return *keys_;
+    }
+
+    SoftIssuerCard::TapeState &SoftIssuerCard::RequireOpenTape(const TapeUuid &uuid)
+    {
+        const auto it = tapes_.find(uuid);
+        if (it == tapes_.end())
+            throw CardError(CardStatus::UnknownTape, "issuer card: this card did not start that tape");
+        if (it->second.finished)
+            throw CardError(CardStatus::TapeFinished, "issuer card: that tape has been finished");
+        return it->second;
+    }
+
+    CardSignature SoftIssuerCard::Sign(std::span<const std::byte> message)
+    {
+        const Keys &keys = RequireKeys();
+        if (next_number_ >= supply_)
+            throw CardError(CardStatus::SupplyExhausted, "issuer card: the signing key has no signatures left");
+        const std::uint32_t number = next_number_++; // spent from here on, whatever happens
+        return CardSignature{number, SlhDsaSign(keys.signer.secret.span(), SoftSignedBytes(number, message))};
+    }
+
+    IssuerPublicKey SoftIssuerCard::PublicKey()
+    {
+        const Keys &keys = RequireKeys();
+        return IssuerPublicKey{CardSignatureScheme::SoftSlhDsaSha2_256s,
+                               std::vector<std::byte>(keys.signer.pub.begin(), keys.signer.pub.end())};
+    }
+
+    std::vector<HybridPublicKey> SoftIssuerCard::KeyList() { return key_list_; }
+
+    std::uint32_t SoftIssuerCard::Remaining() { return supply_ - next_number_; }
+
+    std::vector<IssuerCard::LedgerEntry> SoftIssuerCard::Ledger()
+    {
+        std::vector<LedgerEntry> out;
+        out.reserve(tape_order_.size());
+        for (const TapeUuid &uuid : tape_order_)
+        {
+            const TapeState &t = tapes_.at(uuid);
+            out.push_back(LedgerEntry{uuid, t.sessions, t.finished});
+        }
+        return out;
+    }
+
+    IssuerCard::NewTapeResult SoftIssuerCard::NewTape(const Hash &tape_keys_hash)
+    {
+        RequireKeys();
+        if (key_list_.empty())
+            throw CardError(CardStatus::NoKeyList, "issuer card: no client key list loaded");
+
+        TapeUuid uuid = RandomUuid();
+        while (tapes_.contains(uuid)) // 122 random bits: will not happen, but a card must be sure
+            uuid = RandomUuid();
+
+        // Sign first: if the supply is used up, no tape may appear in the ledger.
+        CardSignature sig = Sign(GenesisMessage(uuid, KeyListHash(key_list_), tape_keys_hash));
+        tapes_.emplace(uuid, TapeState{});
+        tape_order_.push_back(uuid);
+        return NewTapeResult{uuid, std::move(sig)};
+    }
+
+    IssuerCard::SessionGrant SoftIssuerCard::BeginSession(const TapeUuid &uuid, const Hash &session_key_hash,
+                                                          const Hash &prev)
+    {
+        const Keys &keys = RequireKeys();
+        TapeState &tape = RequireOpenTape(uuid);
+
+        const std::uint64_t generation = tape.sessions + 1;
+        CardSignature cert = Sign(SessionCertMessage(uuid, generation, session_key_hash, prev));
+        tape.sessions = generation; // from now on this number is never certified again
+
+        return SessionGrant{generation, std::move(cert), DeriveKey(keys.card_secret.span(), "tapir/v2/name", uuid)};
+    }
+
+    CardSignature SoftIssuerCard::Finish(const TapeUuid &uuid, const Hash &final_hash)
+    {
+        TapeState &tape = RequireOpenTape(uuid);
+        CardSignature sig = Sign(FinalMessage(uuid, final_hash));
+        tape.finished = true;
+        return sig;
+    }
+
+    void SoftIssuerCard::Login(std::string_view admin_pin) { pin_.Verify(admin_pin); }
+
+    void SoftIssuerCard::Logout() { pin_.Reset(); }
+
+    IssuerPublicKey SoftIssuerCard::GenerateKeys()
+    {
+        pin_.Require();
+        if (keys_)
+            throw CardError(CardStatus::AlreadyInitialised, "issuer card: keys already exist");
+        Keys keys{SlhDsaGenerate(), SecureBytes<kKeySize>()};
+        RandomBytes(keys.card_secret.span());
+        keys_.emplace(std::move(keys));
+        return PublicKey();
+    }
+
+    void SoftIssuerCard::LoadKeyList(std::span<const HybridPublicKey> key_list)
+    {
+        pin_.Require();
+        if (key_list.empty())
+            throw CardError(CardStatus::InvalidArgument, "issuer card: the key list must not be empty");
+        key_list_.assign(key_list.begin(), key_list.end());
+    }
+
+    // ── software opening card ────────────────────────────────────────────────────
+
+    SoftOpeningCard::SoftOpeningCard(std::string_view pin, std::uint32_t unwrap_limit)
+        : pin_(pin), keys_(HybridGenerate()), unwraps_left_(unwrap_limit)
+    {
+    }
+
+    HybridPublicKey SoftOpeningCard::PublicKey() { return keys_.pub; }
+
+    std::uint32_t SoftOpeningCard::UnwrapsRemaining() { return unwraps_left_; }
+
+    void SoftOpeningCard::Login(std::string_view pin) { pin_.Verify(pin); }
+
+    void SoftOpeningCard::Logout() { pin_.Reset(); }
+
+    SecureBytes<kP521SharedSize> SoftOpeningCard::P521Agree(std::span<const std::byte, kP521PublicSize> point)
+    {
+        pin_.Require();
+        try
+        {
+            return P521Shared(keys_.secret.p521.span(), point);
+        }
+        catch (const CryptoError &)
+        {
+            // The only input-dependent failure of the agreement is a bad point.
+            throw CardError(CardStatus::InvalidArgument, "opening card: not a valid P-521 point");
+        }
+    }
+
+    SecureBytes<kMlKemSharedSize>
+    SoftOpeningCard::MlKemDecaps(std::span<const std::byte, kMlKemCiphertextSize> ciphertext)
+    {
+        pin_.Require();
+        if (unwraps_left_ == 0)
+            throw CardError(CardStatus::UnwrapLimitReached, "opening card: its lifetime unwrap limit is used up");
+        --unwraps_left_; // spent before the operation runs, as a card would do it
+        return security::MlKemDecaps(keys_.secret.mlkem_seed.span(), ciphertext);
+    }
+
+} // namespace tapir::security
