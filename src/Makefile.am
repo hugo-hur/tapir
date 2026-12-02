@@ -10,7 +10,8 @@ libtapir_a_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(JSON_CFLAGS) $(CRYPTO_CFLAGS)
 # see configure --enable-encryption.
 if TAPIR_ENCRYPTION
 libtapir_a_SOURCES += crypto.cpp crypto.hpp card.cpp card.hpp tape_keys.cpp tape_keys.hpp \
-                      tape_format.cpp tape_format.hpp byte_writer.hpp
+                      tape_format.cpp tape_format.hpp tape_manifest.cpp tape_manifest.hpp \
+                      byte_writer.hpp json_codec.hpp
 endif
 
 bin_PROGRAMS = tapir tfsck mktapir
@@ -74,6 +75,14 @@ TESTS          += test_tape_format
 test_tape_format_SOURCES  = test_tape_format.cpp
 test_tape_format_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(CRYPTO_CFLAGS)
 test_tape_format_LDADD    = libtapir.a $(CRYPTO_LIBS)
+
+# The manifest of an encrypted tape: name tags, encrypted file lists, the
+# session log and its public check, and that Index refuses it by name.
+check_PROGRAMS += test_tape_manifest
+TESTS          += test_tape_manifest
+test_tape_manifest_SOURCES  = test_tape_manifest.cpp
+test_tape_manifest_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(CRYPTO_CFLAGS)
+test_tape_manifest_LDADD    = libtapir.a $(CRYPTO_LIBS)
 endif
 
 test_security_SOURCES  = test_security.cpp

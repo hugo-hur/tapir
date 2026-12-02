@@ -22,7 +22,11 @@ namespace tapir
     // archives. v2 is an object { format_version, volume_uuid, generations, archives }
     // — the "generations" directory lets a reader locate every generation's manifest
     // from one manifest. load() accepts both; serialize() always writes the latest.
+    // v3 is the manifest of an ENCRYPTED tape (security/tape_manifest.hpp): a log of
+    // sessions with encrypted file lists, which this class cannot read. load() refuses
+    // it by name instead of failing on a missing field.
     static constexpr int kManifestFormatVersion = 2;
+    static constexpr int kEncryptedManifestFormatVersion = 3;
 
     static std::vector<std::string> split(const std::string &p)
     {
@@ -214,6 +218,16 @@ namespace tapir
         const bool v2 = root.is_object();
         if (v2)
         {
+            if (auto vit = root.find("format_version"); vit != root.end() && vit->is_number_integer())
+            {
+                const auto version = vit->get<std::int64_t>();
+                if (version == kEncryptedManifestFormatVersion)
+                    throw std::runtime_error("manifest: this is an encrypted tape (manifest format 3); "
+                                             "its file list can only be read after unlocking the tape");
+                if (version > kManifestFormatVersion)
+                    throw std::runtime_error("manifest: format version " + std::to_string(version) +
+                                             " is newer than this tapir understands");
+            }
             auto ait = root.find("archives");
             if (ait == root.end() || !ait->is_array())
                 throw std::runtime_error("manifest: object form missing 'archives' array");

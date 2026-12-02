@@ -168,6 +168,19 @@ static void test_manifest_generations_directory()
     legacy.load(v1);
     CHECK(legacy.resolve("old") != nullptr);
     CHECK(legacy.generations().size() == 1 && legacy.generations()[0].second == 1);
+
+    // The manifest of an encrypted tape (format 3), or of a newer tapir, is refused by
+    // name instead of being misread as a v2 manifest with a missing field.
+    const auto load_error = [](const char *text) {
+        Index i;
+        try { i.load(text); }
+        catch (const std::exception &e) { return std::string(e.what()); }
+        return std::string();
+    };
+    CHECK(load_error(R"({"format_version":3,"volume_uuid":"x","genesis":{},"groups":[]})")
+              .find("encrypted tape") != std::string::npos);
+    CHECK(load_error(R"({"format_version":9,"archives":[]})").find("newer than") != std::string::npos);
+    CHECK(load_error(R"({"format_version":2,"archives":[]})").empty());
 }
 
 static void test_last_occurrence_wins()
