@@ -331,6 +331,15 @@ static void test_tape_life(std::vector<SoftOpeningCard> &cards, std::span<const 
     CHECK(!same_key(s2.data_key, s1.data_key));
     CHECK(!same_key(s2.index_key, s1.index_key));
     CHECK(same_key(s2.name_key, s1.name_key)); // name tags must match across a tape's sessions
+    // The same key is available without a session, and costs no signature.
+    {
+        const std::uint32_t before = issuer.Remaining();
+        CHECK(same_key(issuer.NameKey(genesis.uuid), s1.name_key));
+        CHECK(issuer.Remaining() == before);
+        TapeUuid stranger = genesis.uuid;
+        stranger[0] ^= std::byte{0x01};
+        CHECK_CARD_ERROR(issuer.NameKey(stranger), CardStatus::UnknownTape);
+    }
     // Session 1's key did not sign for session 2.
     CHECK(!VerifyHeaderSignature(s2.record, header, header_sig));
 

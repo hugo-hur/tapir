@@ -33,6 +33,10 @@ namespace tapir
         mode_t mode = 0;    // permission bits (0 → use kFileMode default)
     };
 
+    // The member name the helpers below give a path: a leading "./" or "/" is
+    // stripped. For callers that need to know a member's name before it is written.
+    std::string tar_member_name(const std::string &path);
+
     // Read a whole member into memory (e.g. manifest.json).
     bool tar_read_member(struct archive *a, const std::string &member, std::string &out);
 

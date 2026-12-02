@@ -11,6 +11,8 @@ libtapir_a_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(JSON_CFLAGS) $(CRYPTO_CFLAGS)
 if TAPIR_ENCRYPTION
 libtapir_a_SOURCES += crypto.cpp crypto.hpp card.cpp card.hpp tape_keys.cpp tape_keys.hpp \
                       tape_format.cpp tape_format.hpp tape_manifest.cpp tape_manifest.hpp \
+                      tape_stream.cpp tape_stream.hpp session_entries.cpp session_entries.hpp \
+                      encrypted_append.cpp encrypted_append.hpp \
                       byte_writer.hpp json_codec.hpp
 endif
 
@@ -83,6 +85,14 @@ TESTS          += test_tape_manifest
 test_tape_manifest_SOURCES  = test_tape_manifest.cpp
 test_tape_manifest_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(CRYPTO_CFLAGS)
 test_tape_manifest_LDADD    = libtapir.a $(CRYPTO_LIBS)
+
+# Whole append runs on an encrypted tape, with ordinary files standing in for
+# the tape files: write through libarchive, then read back as a restore does.
+check_PROGRAMS += test_encrypted_append
+TESTS          += test_encrypted_append
+test_encrypted_append_SOURCES  = test_encrypted_append.cpp
+test_encrypted_append_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(CRYPTO_CFLAGS)
+test_encrypted_append_LDADD    = libtapir.a $(LIBARCHIVE_LIBS) $(CRYPTO_LIBS)
 endif
 
 test_security_SOURCES  = test_security.cpp

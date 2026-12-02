@@ -181,6 +181,16 @@ namespace tapir::security
         return out;
     }
 
+    SecureBytes<kKeySize> SoftIssuerCard::NameKey(const TapeUuid &uuid)
+    {
+        const Keys &keys = RequireKeys();
+        // Only for tapes this card started (finished ones included: their names
+        // can still be checked). The key of an arbitrary UUID is nobody's business.
+        if (!tapes_.contains(uuid))
+            throw CardError(CardStatus::UnknownTape, "issuer card: this card did not start that tape");
+        return DeriveKey(keys.card_secret.span(), "tapir/v2/name", uuid);
+    }
+
     IssuerCard::NewTapeResult SoftIssuerCard::NewTape(const Hash &tape_keys_hash)
     {
         RequireKeys();
@@ -201,14 +211,14 @@ namespace tapir::security
     IssuerCard::SessionGrant SoftIssuerCard::BeginSession(const TapeUuid &uuid, const Hash &session_key_hash,
                                                           const Hash &prev)
     {
-        const Keys &keys = RequireKeys();
+        RequireKeys();
         TapeState &tape = RequireOpenTape(uuid);
 
         const std::uint64_t generation = tape.sessions + 1;
         CardSignature cert = Sign(SessionCertMessage(uuid, generation, session_key_hash, prev));
         tape.sessions = generation; // from now on this number is never certified again
 
-        return SessionGrant{generation, std::move(cert), DeriveKey(keys.card_secret.span(), "tapir/v2/name", uuid)};
+        return SessionGrant{generation, std::move(cert), NameKey(uuid)};
     }
 
     CardSignature SoftIssuerCard::Finish(const TapeUuid &uuid, const Hash &final_hash)

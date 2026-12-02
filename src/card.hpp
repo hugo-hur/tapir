@@ -160,6 +160,12 @@ namespace tapir::security
         };
         virtual std::vector<LedgerEntry> Ledger() = 0;
 
+        // The name-tag key of a tape this card started,
+        // HMAC(card secret, "tapir/v2/name" ‖ uuid). Costs no signature, so a
+        // writer can check its file names against the tape before it spends one
+        // on a session. BeginSession returns the same key.
+        virtual SecureBytes<kKeySize> NameKey(const TapeUuid &uuid) = 0;
+
         // Start a tape. The card picks the UUID, so nobody can start the same tape
         // twice, and signs GenesisMessage(uuid, H(its key list), tape_keys_hash).
         struct NewTapeResult
@@ -257,6 +263,7 @@ namespace tapir::security
         std::vector<HybridPublicKey> KeyList() override;
         std::uint32_t Remaining() override;
         std::vector<LedgerEntry> Ledger() override;
+        SecureBytes<kKeySize> NameKey(const TapeUuid &uuid) override;
         NewTapeResult NewTape(const Hash &tape_keys_hash) override;
         SessionGrant BeginSession(const TapeUuid &uuid, const Hash &session_key_hash, const Hash &prev) override;
         CardSignature Finish(const TapeUuid &uuid, const Hash &final_hash) override;

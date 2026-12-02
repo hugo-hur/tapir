@@ -337,6 +337,8 @@ namespace tapir
         return r == ARCHIVE_EOF;
     }
 
+    std::string tar_member_name(const std::string &path) { return normalize(path.c_str()); }
+
     bool tar_create_from_paths_with_blocks(
         const std::vector<std::string> &paths,
         struct archive *out, int64_t bsize,
