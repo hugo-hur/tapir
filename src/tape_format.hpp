@@ -144,6 +144,7 @@ namespace tapir::security
     // SHA-256(C ‖ E) of a session's encapsulation, as headers and statements refer to it.
     Hash EncapsulationHash(const SessionRecord &session);
 
+    // The fields of that message, without the label (SignHeader adds it).
     std::vector<std::byte> HeaderMessage(const TapeUuid &uuid, std::uint64_t generation,
                                          std::uint32_t data_tape_file, std::uint32_t block_factor,
                                          const Hash &encapsulation_hash, const Hash &genesis_hash);

@@ -352,6 +352,9 @@ static void test_tape()
     WriteSession s1 = BeginWriteSession(issuer, genesis.uuid, genesis.keys.tape_pub, GenesisHash(genesis));
     const SessionHeader header1 = MakeHeader(genesis, s1, 1, bf);
     CHECK(VerifyHeader(header1) == HeaderStatus::Ok);
+    // The signed fields: uuid, generation, tape file, blocking factor and two hashes; the label is added once.
+    CHECK(HeaderMessage(genesis.uuid, 1, 1, bf, EncapsulationHash(s1.record), GenesisHash(genesis)).size() ==
+          16 + 8 + 4 + 4 + 32 + 32);
 
     const std::vector<std::byte> tar1 = pattern(2 * P + 1234, 3); // two full frames and a partial one
     const DataFile file1 = write_data_file(header1, s1, tar1);

@@ -506,8 +506,9 @@ namespace tapir::security
                                          std::uint32_t block_factor, const Hash &encapsulation_hash,
                                          const Hash &genesis_hash)
     {
+        // No label here: SignHeader and VerifyHeaderSignature put "tapir/v2/header" in front.
         ByteWriter w;
-        w.Label("tapir/v2/header").Bytes(uuid).U64(generation).U32(data_tape_file).U32(block_factor);
+        w.Bytes(uuid).U64(generation).U32(data_tape_file).U32(block_factor);
         w.Bytes(encapsulation_hash).Bytes(genesis_hash);
         return w.Take();
     }
