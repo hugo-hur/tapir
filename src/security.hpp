@@ -15,7 +15,9 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace tapir::security
 {
@@ -57,7 +59,10 @@ namespace tapir::security
         static_assert(N > 0 && N <= static_cast<std::size_t>(std::numeric_limits<int>::max()),
                       "N too large for RAND_bytes");
         std::array<std::byte, N> b;
-        RAND_bytes(reinterpret_cast<unsigned char *>(b.data()), static_cast<int>(N));
+        // RAND_bytes can fail (e.g. the generator could not be seeded). Using the buffer
+        // anyway would hand out predictable "random" bytes, so fail loudly instead.
+        if (RAND_bytes(reinterpret_cast<unsigned char *>(b.data()), static_cast<int>(N)) != 1)
+            throw std::runtime_error("RAND_bytes failed");
         return b;
     }
 
@@ -104,16 +109,6 @@ namespace tapir::security
         {
             return Oneshot(a.data(), N * sizeof(T));
         }
-    };
-
-    class SoftwareEncryption
-    {
-    public:
-        // Per-tape key = HMAC-SHA256(master_key, volume_uuid || write_generation_BE).
-        // Stateless; public + static so it is covered by known-answer tests (test_security).
-        static std::array<std::byte, 32> derive_per_tape_key(const std::array<std::byte, 32> &master_key,
-                                                             const std::array<std::byte, 16> &volume_uuid,
-                                                             const std::uint64_t &write_generation);
     };
 }
 

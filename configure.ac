@@ -8,6 +8,7 @@
 #   4. libfuse 3 (>= 3.0), required.
 #   5. nlohmann/json (>= 3.0) for parsing the manifest index.
 #   6. libcrypto (OpenSSL) for SHA-256 of appended files.
+#   7. optionally OpenSSL >= 3.5 (ML-KEM, SLH-DSA) for the encryption primitives.
 #
 # Bootstrap with:  autoreconf -i   (the C++ std macros are vendored in m4/, so
 # autoconf-archive is NOT required; pkg-config is used for the libraries).
@@ -309,6 +310,24 @@ CPPFLAGS="$ax_save_CPPFLAGS"
 PKG_CHECK_MODULES([CRYPTO], [libcrypto >= 1.1], [],
   [AC_MSG_ERROR([libcrypto (OpenSSL) >= 1.1 is required — install libssl-dev])])
 
+# ── 7. Encryption primitives (optional) ───────────────────────────────────────
+# src/crypto.cpp needs ML-KEM-1024 and SLH-DSA, which OpenSSL provides from 3.5.
+# Built automatically when that is available; control with --enable-encryption.
+AC_ARG_ENABLE([encryption],
+  [AS_HELP_STRING([--enable-encryption@<:@=auto|yes|no@:>@],
+     [build the encryption primitives; needs OpenSSL >= 3.5 (default: auto)])],
+  [], [enable_encryption=auto])
+
+have_encryption=no
+AS_IF([test "x$enable_encryption" != "xno"],
+  [PKG_CHECK_EXISTS([libcrypto >= 3.5], [have_encryption=yes], [have_encryption=no])])
+AS_IF([test "x$enable_encryption" = "xyes" && test "x$have_encryption" != "xyes"],
+  [AC_MSG_ERROR([--enable-encryption=yes needs libcrypto (OpenSSL) >= 3.5 for ML-KEM and SLH-DSA])])
+AS_IF([test "x$have_encryption" = "xyes"],
+  [AC_DEFINE([TAPIR_ENCRYPTION], [1],
+     [Define if the encryption primitives are built (needs OpenSSL >= 3.5).])])
+AM_CONDITIONAL([TAPIR_ENCRYPTION], [test "x$have_encryption" = "xyes"])
+
 AC_CONFIG_FILES([Makefile src/Makefile])
 AC_OUTPUT
 
@@ -330,4 +349,5 @@ AC_MSG_NOTICE([
     libfuse ........... fuse3  ($FUSE_LIBS)
     nlohmann/json ..... ${JSON_CFLAGS:-(default include path)}
     libcrypto ......... $CRYPTO_LIBS
+    encryption ........ $have_encryption
 ])

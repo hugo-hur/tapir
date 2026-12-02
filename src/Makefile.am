@@ -6,6 +6,11 @@ libtapir_a_SOURCES = index.cpp tar_io.cpp tape.cpp security.cpp cli.cpp \
                      writer.hpp writer_task.hpp tape_volume.hpp
 libtapir_a_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(JSON_CFLAGS) $(CRYPTO_CFLAGS)
 
+# Encryption primitives (crypto.cpp) need OpenSSL >= 3.5; see configure --enable-encryption.
+if TAPIR_ENCRYPTION
+libtapir_a_SOURCES += crypto.cpp crypto.hpp
+endif
+
 bin_PROGRAMS = tapir tfsck mktapir
 
 # tapir: the FUSE mount (needs libfuse3) — a thin adapter over TapeVolume in libtapir
@@ -42,6 +47,16 @@ AM_TESTS_ENVIRONMENT = TAPIR_BIN_DIR='$(abs_builddir)'; export TAPIR_BIN_DIR; \
 EXTRA_DIST           = test_tape_lib.sh test_tape_mount.sh test_tape_import.sh \
                        test_tape_append.sh test_tape_import_fix.sh test_tape_upgrade.sh \
                        test_tape_ew.sh
+
+# Device-free unit tests of the encryption primitives: known-answer vectors,
+# round trips and tamper checks. Built only with TAPIR_ENCRYPTION.
+if TAPIR_ENCRYPTION
+check_PROGRAMS += test_crypto
+TESTS          += test_crypto
+test_crypto_SOURCES  = test_crypto.cpp test_vectors_composite_kem.hpp
+test_crypto_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(CRYPTO_CFLAGS)
+test_crypto_LDADD    = libtapir.a $(CRYPTO_LIBS)
+endif
 
 test_security_SOURCES  = test_security.cpp
 test_security_CPPFLAGS = $(CRYPTO_CFLAGS)
