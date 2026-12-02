@@ -41,6 +41,7 @@ namespace tapir::security
         inline constexpr std::size_t kMaxCardSignature = 64u * 1024;
         inline constexpr std::size_t kMaxIssuerKey = 4u * 1024;
         inline constexpr std::size_t kMaxWraps = 256;
+        inline constexpr std::size_t kMaxWrapPart = 16u * 1024; // one part of a wrap, any suite
 
         // ── hex and base64 (strict: no whitespace, canonical padding) ────────────────
 
@@ -292,7 +293,8 @@ namespace tapir::security
         {
             json wraps = json::array();
             for (const KeyWrap &w : g.keys.wraps)
-                wraps.push_back({{"recipient", ToHex(w.recipient)},
+                wraps.push_back({{"suite", w.suite},
+                                 {"recipient", ToHex(w.recipient)},
                                  {"C", ToBase64(w.C)},
                                  {"E", ToBase64(w.E)},
                                  {"W", ToBase64(w.sealed)}});
@@ -333,12 +335,17 @@ namespace tapir::security
                 for (const json &item : *wraps)
                 {
                     const Fields wf(&item, ok);
+                    // The sizes of C, E and W depend on the wrap's suite, which this
+                    // build may not know: form is checked here, meaning at unwrap.
                     KeyWrap w;
+                    w.suite = wf.String("suite");
+                    if (!ValidSuiteName(w.suite))
+                        ok = false;
                     wf.Hex("recipient", w.recipient);
-                    wf.Base64("C", w.C);
-                    wf.Base64("E", w.E);
-                    wf.Base64("W", w.sealed);
-                    g.keys.wraps.push_back(w);
+                    w.C = wf.Base64Var("C", kMaxWrapPart);
+                    w.E = wf.Base64Var("E", kMaxWrapPart);
+                    w.sealed = wf.Base64Var("W", kMaxWrapPart);
+                    g.keys.wraps.push_back(std::move(w));
                 }
 
             g.signature = SignatureFromJson(f.Object("signature"));

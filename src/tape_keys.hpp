@@ -38,19 +38,24 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace tapir::security
 {
     // ── tape start ───────────────────────────────────────────────────────────────
 
-    // The tape's secret key (P-384 scalar ‖ ML-KEM seed) encrypted for one opening card.
+    // The tape's secret key (P-384 scalar ‖ ML-KEM seed) encrypted for one opening
+    // card. `suite` says which pairing that card uses, and with it how long C and
+    // E are; a reader that does not know a suite leaves that wrap alone but still
+    // carries and hashes it, because the tape-start signature covers every wrap.
     struct KeyWrap
     {
-        Hash recipient{};                                                // HybridPublicHash of the card
-        std::array<std::byte, kMlKemCiphertextSize> C{};                 // hybrid encapsulation to the card,
-        std::array<std::byte, kP384PublicSize> E{};                      //   ML-KEM part and P-384 part
-        std::array<std::byte, kHybridSecretSize + kGcmTagSize> sealed{}; // AES-256-GCM(k, tape secret)
+        std::string suite;             // the pairing of the card this wrap is for (see OpeningKey)
+        Hash recipient{};              // OpeningKeyHash of that card
+        std::vector<std::byte> C;      // hybrid encapsulation to the card: the ML-KEM part
+        std::vector<std::byte> E;      //   and the traditional part
+        std::vector<std::byte> sealed; // AES-256-GCM(k, tape secret)
         friend bool operator==(const KeyWrap &, const KeyWrap &) = default;
     };
 
@@ -64,8 +69,10 @@ namespace tapir::security
     // Each wrap is opened again and compared before the secret is dropped, so a
     // wrap that could never be opened is caught here and not at a restore years
     // later. (That check covers the sealing step; it cannot involve the cards.)
-    // Throws std::invalid_argument for an empty list.
-    TapeKeys CreateTapeKeys(std::span<const HybridPublicKey> key_list);
+    // Throws std::invalid_argument for an empty list, and for a list with a key
+    // whose suite this build cannot wrap to: leaving that card out would start a
+    // tape its holder believes they can open.
+    TapeKeys CreateTapeKeys(std::span<const OpeningKey> key_list);
 
     // SHA-256 over the tape's public key and all wraps: what the issuer card signs at tape start.
     Hash TapeKeysHash(const TapeKeys &keys);
@@ -141,8 +148,9 @@ namespace tapir::security
     enum class UnwrapStatus
     {
         Ok,
-        NotARecipient, // the tape has no wrap for this card
-        Damaged,       // the wrap for this card does not open, or opens to a different key
+        NotARecipient,    // the tape has no wrap for this card
+        UnsupportedSuite, // there is a wrap for this card, but for a pairing this build cannot open
+        Damaged,          // the wrap for this card does not open, or opens to a different key
     };
     struct UnwrapResult
     {

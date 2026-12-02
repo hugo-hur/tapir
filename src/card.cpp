@@ -62,12 +62,60 @@ namespace tapir::security
         return Sha256Of(w.View());
     }
 
-    Hash KeyListHash(std::span<const HybridPublicKey> key_list)
+    bool ValidSuiteName(std::string_view suite) noexcept
     {
-        ByteWriter w(32 + key_list.size() * (kMlKemPublicSize + kP384PublicSize));
+        if (suite.empty() || suite.size() > 64)
+            return false;
+        for (const char c : suite)
+            if (c <= ' ' || c > '~') // also keeps the zero byte out, which ends a label when hashed
+                return false;
+        return true;
+    }
+
+    OpeningKey MakeOpeningKey(const HybridPublicKey &key)
+    {
+        return OpeningKey{std::string(kSuiteMlKem1024P384),
+                          std::vector<std::byte>(key.mlkem.begin(), key.mlkem.end()),
+                          std::vector<std::byte>(key.p384.begin(), key.p384.end())};
+    }
+
+    std::optional<HybridPublicKey> SupportedOpeningKey(const OpeningKey &key)
+    {
+        if (key.suite != kSuiteMlKem1024P384 || key.mlkem.size() != kMlKemPublicSize ||
+            key.trad.size() != kP384PublicSize)
+            return std::nullopt;
+        HybridPublicKey out;
+        std::copy(key.mlkem.begin(), key.mlkem.end(), out.mlkem.begin());
+        std::copy(key.trad.begin(), key.trad.end(), out.p384.begin());
+        return out;
+    }
+
+    namespace
+    {
+        // A tagged key as hashed bytes. The parts have no fixed size across
+        // suites, so each carries its length.
+        void AppendOpeningKey(ByteWriter &w, const OpeningKey &key)
+        {
+            w.Label(key.suite);
+            w.U32(static_cast<std::uint32_t>(key.mlkem.size())).Bytes(key.mlkem);
+            w.U32(static_cast<std::uint32_t>(key.trad.size())).Bytes(key.trad);
+        }
+    } // namespace
+
+    Hash OpeningKeyHash(const OpeningKey &key)
+    {
+        ByteWriter w(64 + key.mlkem.size() + key.trad.size());
+        w.Label("tapir/v2/opening-key");
+        AppendOpeningKey(w, key);
+        return Sha256Of(w.View());
+    }
+
+    Hash KeyListHash(std::span<const OpeningKey> key_list)
+    {
+        ByteWriter w;
         w.Label("tapir/v2/key-list").U32(static_cast<std::uint32_t>(key_list.size()));
-        for (const HybridPublicKey &k : key_list)
-            w.Bytes(k.mlkem).Bytes(k.p384);
+        for (const OpeningKey &key : key_list)
+            AppendOpeningKey(w, key);
         return Sha256Of(w.View());
     }
 
@@ -165,7 +213,7 @@ namespace tapir::security
                                std::vector<std::byte>(keys.signer.pub.begin(), keys.signer.pub.end())};
     }
 
-    std::vector<HybridPublicKey> SoftIssuerCard::KeyList() { return key_list_; }
+    std::vector<OpeningKey> SoftIssuerCard::KeyList() { return key_list_; }
 
     std::uint32_t SoftIssuerCard::Remaining() { return supply_ - next_number_; }
 
@@ -244,11 +292,16 @@ namespace tapir::security
         return PublicKey();
     }
 
-    void SoftIssuerCard::LoadKeyList(std::span<const HybridPublicKey> key_list)
+    void SoftIssuerCard::LoadKeyList(std::span<const OpeningKey> key_list)
     {
         pin_.Require();
         if (key_list.empty())
             throw CardError(CardStatus::InvalidArgument, "issuer card: the key list must not be empty");
+        // The card keeps the keys as they are and does not judge their suites;
+        // it only refuses entries that could not be hashed or stored sensibly.
+        for (const OpeningKey &key : key_list)
+            if (!ValidSuiteName(key.suite) || key.mlkem.empty() || key.trad.empty())
+                throw CardError(CardStatus::InvalidArgument, "issuer card: a key list entry is malformed");
         key_list_.assign(key_list.begin(), key_list.end());
     }
 
@@ -259,7 +312,7 @@ namespace tapir::security
     {
     }
 
-    HybridPublicKey SoftOpeningCard::PublicKey() { return keys_.pub; }
+    OpeningKey SoftOpeningCard::PublicKey() { return MakeOpeningKey(keys_.pub); }
 
     std::uint32_t SoftOpeningCard::UnwrapsRemaining() { return unwraps_left_; }
 

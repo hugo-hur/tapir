@@ -70,10 +70,23 @@ namespace tapir::security
 
     // ── tape start ───────────────────────────────────────────────────────────────
 
-    TapeKeys CreateTapeKeys(std::span<const HybridPublicKey> key_list)
+    TapeKeys CreateTapeKeys(std::span<const OpeningKey> key_list)
     {
         if (key_list.empty())
             throw std::invalid_argument("CreateTapeKeys: the key list is empty, nobody could open the tape");
+        // Look at every tag before making anything: a key this build cannot wrap
+        // to stops the tape start, it is never skipped.
+        std::vector<HybridPublicKey> card_keys;
+        card_keys.reserve(key_list.size());
+        for (std::size_t i = 0; i < key_list.size(); ++i)
+        {
+            const std::optional<HybridPublicKey> key = SupportedOpeningKey(key_list[i]);
+            if (!key)
+                throw std::invalid_argument("CreateTapeKeys: key " + std::to_string(i + 1) +
+                                            " of the key list is for the pairing '" + key_list[i].suite +
+                                            "', which this writer cannot wrap to");
+            card_keys.push_back(*key);
+        }
 
         const HybridKeyPair tape = HybridGenerate();
         const SecureBytes<kHybridSecretSize> tape_secret = SerialiseSecret(tape.secret);
@@ -88,15 +101,17 @@ namespace tapir::security
         out.wraps.reserve(key_list.size());
         const Hash aad = HybridPublicHash(tape.pub); // ties each wrap to this tape's key
 
-        for (const HybridPublicKey &card_pub : key_list)
+        for (std::size_t i = 0; i < key_list.size(); ++i)
         {
-            const HybridEncapsulation enc = HybridEncaps(card_pub);
+            const HybridEncapsulation enc = HybridEncaps(card_keys[i]);
             const SecureBytes<kKeySize> wrap_key = DeriveKey(enc.shared.span(), kWrapLabel);
 
             KeyWrap wrap;
-            wrap.recipient = HybridPublicHash(card_pub);
-            wrap.C = enc.C;
-            wrap.E = enc.E;
+            wrap.suite = key_list[i].suite;
+            wrap.recipient = OpeningKeyHash(key_list[i]);
+            wrap.C.assign(enc.C.begin(), enc.C.end());
+            wrap.E.assign(enc.E.begin(), enc.E.end());
+            wrap.sealed.resize(kHybridSecretSize + kGcmTagSize);
             AesGcmSeal(wrap_key.span(), kZeroNonce, aad, tape_secret.span(), wrap.sealed);
 
             SecureBytes<kHybridSecretSize> read_back;
@@ -104,18 +119,25 @@ namespace tapir::security
                 !ConstantTimeEqual(read_back.span(), tape_secret.span()))
                 throw CryptoError("CreateTapeKeys: a key wrap does not open to the tape secret");
 
-            out.wraps.push_back(wrap);
+            out.wraps.push_back(std::move(wrap));
         }
         return out; // `tape` and `tape_secret` are wiped here: the writer keeps no way to decrypt
     }
 
     Hash TapeKeysHash(const TapeKeys &keys)
     {
-        ByteWriter w(64 + kMlKemPublicSize + kP384PublicSize + keys.wraps.size() * sizeof(KeyWrap));
+        ByteWriter w;
         w.Label("tapir/v2/tape-keys").Bytes(keys.tape_pub.mlkem).Bytes(keys.tape_pub.p384);
         w.U32(static_cast<std::uint32_t>(keys.wraps.size()));
+        // A wrap's parts have no fixed size across suites, so each carries its
+        // length; the tag is hashed too, so a wrap cannot be relabelled.
         for (const KeyWrap &wrap : keys.wraps)
-            w.Bytes(wrap.recipient).Bytes(wrap.C).Bytes(wrap.E).Bytes(wrap.sealed);
+        {
+            w.Label(wrap.suite).Bytes(wrap.recipient);
+            w.U32(static_cast<std::uint32_t>(wrap.C.size())).Bytes(wrap.C);
+            w.U32(static_cast<std::uint32_t>(wrap.E.size())).Bytes(wrap.E);
+            w.U32(static_cast<std::uint32_t>(wrap.sealed.size())).Bytes(wrap.sealed);
+        }
         return Sha256Of(w.View());
     }
 
@@ -124,7 +146,7 @@ namespace tapir::security
         TapeGenesis genesis;
         genesis.issuer = issuer.PublicKey(); // first: a card without keys must fail before any work
 
-        const std::vector<HybridPublicKey> key_list = issuer.KeyList();
+        const std::vector<OpeningKey> key_list = issuer.KeyList();
         if (key_list.empty())
             throw CardError(CardStatus::NoKeyList, "StartTape: the issuer card has no client key list");
 
@@ -219,19 +241,32 @@ namespace tapir::security
 
     UnwrapResult UnwrapTapeKey(OpeningCard &card, const TapeKeys &keys)
     {
-        const HybridPublicKey card_pub = card.PublicKey();
-        const Hash card_id = HybridPublicHash(card_pub);
+        const OpeningKey card_key = card.PublicKey();
+        const Hash card_id = OpeningKeyHash(card_key);
         const auto wrap = std::find_if(keys.wraps.begin(), keys.wraps.end(),
                                        [&](const KeyWrap &w) { return w.recipient == card_id; });
         if (wrap == keys.wraps.end())
             return UnwrapResult{UnwrapStatus::NotARecipient, std::nullopt};
+
+        // The tag before the bytes. The recipient hash covers the card's suite,
+        // so a wrap for this card with another tag has been tampered with.
+        if (wrap->suite != card_key.suite)
+            return UnwrapResult{UnwrapStatus::Damaged, std::nullopt};
+        const std::optional<HybridPublicKey> card_pub = SupportedOpeningKey(card_key);
+        if (!card_pub)
+            return UnwrapResult{UnwrapStatus::UnsupportedSuite, std::nullopt};
+        if (wrap->C.size() != kMlKemCiphertextSize || wrap->E.size() != kP384PublicSize ||
+            wrap->sealed.size() != kHybridSecretSize + kGcmTagSize)
+            return UnwrapResult{UnwrapStatus::Damaged, std::nullopt};
+        const std::span<const std::byte, kMlKemCiphertextSize> C(wrap->C);
+        const std::span<const std::byte, kP384PublicSize> E(wrap->E);
 
         // The P-384 half first: a damaged point is refused there, before the card
         // spends one of its limited ML-KEM decapsulations.
         std::optional<SecureBytes<kP384SharedSize>> ss_p384;
         try
         {
-            ss_p384.emplace(card.P384Agree(wrap->E));
+            ss_p384.emplace(card.P384Agree(E));
         }
         catch (const CardError &e)
         {
@@ -239,9 +274,9 @@ namespace tapir::security
                 throw;
             return UnwrapResult{UnwrapStatus::Damaged, std::nullopt};
         }
-        const SecureBytes<kMlKemSharedSize> ss_mlkem = card.MlKemDecaps(wrap->C);
+        const SecureBytes<kMlKemSharedSize> ss_mlkem = card.MlKemDecaps(C);
 
-        const SecureBytes<kKeySize> shared = HybridCombine(ss_mlkem.span(), ss_p384->span(), wrap->E, card_pub.p384);
+        const SecureBytes<kKeySize> shared = HybridCombine(ss_mlkem.span(), ss_p384->span(), E, card_pub->p384);
         const SecureBytes<kKeySize> wrap_key = DeriveKey(shared.span(), kWrapLabel);
 
         SecureBytes<kHybridSecretSize> opened;

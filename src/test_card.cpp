@@ -10,6 +10,7 @@
 #include "byte_writer.hpp"
 #include "card.hpp"
 #include "crypto.hpp"
+#include "tape_format.hpp"
 #include "tape_keys.hpp"
 
 #include <algorithm>
@@ -74,7 +75,7 @@ static bool same_key(const SecureBytes<kKeySize> &a, const SecureBytes<kKeySize>
 
 // An issuer card as the provider would hand it to the writer: keys generated,
 // the client's key list loaded, logged out again.
-static SoftIssuerCard make_issuer(std::span<const HybridPublicKey> key_list, std::uint32_t supply)
+static SoftIssuerCard make_issuer(std::span<const OpeningKey> key_list, std::uint32_t supply)
 {
     SoftIssuerCard card(kAdminPin, supply);
     card.Login(kAdminPin);
@@ -133,7 +134,7 @@ static void test_pin_rules()
     CHECK_THROWS(SoftOpeningCard("", 4));
 }
 
-static void test_issuer_lifecycle(std::span<const HybridPublicKey> key_list)
+static void test_issuer_lifecycle(std::span<const OpeningKey> key_list)
 {
     std::puts("-- issuer card: blank card, key generation, key list");
     SoftIssuerCard card(kAdminPin, 8);
@@ -179,7 +180,7 @@ static void test_issuer_lifecycle(std::span<const HybridPublicKey> key_list)
     CHECK(card.Remaining() == 8);
 }
 
-static void test_key_wraps(std::span<const HybridPublicKey> key_list)
+static void test_key_wraps(std::span<const OpeningKey> key_list)
 {
     std::puts("-- tape keys: one wrap per card, bound to the tape");
     CHECK_THROWS(CreateTapeKeys({}));
@@ -188,7 +189,7 @@ static void test_key_wraps(std::span<const HybridPublicKey> key_list)
     const TapeKeys b = CreateTapeKeys(key_list);
     CHECK(a.wraps.size() == key_list.size());
     for (std::size_t i = 0; i < key_list.size(); ++i)
-        CHECK(a.wraps[i].recipient == HybridPublicHash(key_list[i]));
+        CHECK(a.wraps[i].recipient == OpeningKeyHash(key_list[i]) && a.wraps[i].suite == kSuiteMlKem1024P384);
     CHECK(a.tape_pub.p384 != b.tape_pub.p384); // every tape gets its own key pair
     CHECK(a.wraps[0] != b.wraps[0]);
     CHECK(a.wraps[0].sealed != a.wraps[1].sealed);
@@ -219,14 +220,54 @@ static void test_key_wraps(std::span<const HybridPublicKey> key_list)
     CHECK(TapeKeysHash(t) != h);
 
     // A key list entry that is not a valid key is refused when wrapping.
-    std::vector<HybridPublicKey> bad(key_list.begin(), key_list.end());
-    bad[1].p384[40] ^= std::byte{0x01}; // no longer a point on the curve
+    std::vector<OpeningKey> bad(key_list.begin(), key_list.end());
+    bad[1].trad[40] ^= std::byte{0x01}; // no longer a point on the curve
     CHECK_THROWS(CreateTapeKeys(bad));
+
+    // The tag is looked at before the bytes. A key for a pairing this build does
+    // not wrap to stops the tape start; it is never left out silently.
+    std::puts("-- suites: a key list entry of an unknown pairing is refused, not skipped");
+    bad.assign(key_list.begin(), key_list.end());
+    bad[2].suite = "MLKEM768-P256";
+    bad[2].mlkem.resize(1184);
+    bad[2].trad.resize(65);
+    CHECK_THROWS(CreateTapeKeys(bad));
+    bad.assign(key_list.begin(), key_list.end());
+    bad[0].suite = "MLKEM768-P256"; // our bytes under another name
+    CHECK_THROWS(CreateTapeKeys(bad));
+    bad.assign(key_list.begin(), key_list.end());
+    bad[0].trad.pop_back(); // the right name, the wrong size
+    CHECK_THROWS(CreateTapeKeys(bad));
+
+    // The tag is part of what names a card and of what the issuer card signs.
+    OpeningKey renamed = key_list[0];
+    renamed.suite = "MLKEM1024-P521";
+    CHECK(OpeningKeyHash(renamed) != OpeningKeyHash(key_list[0]));
+    CHECK(!SupportedOpeningKey(renamed).has_value() && SupportedOpeningKey(key_list[0]).has_value());
+    std::vector<OpeningKey> relabelled(key_list.begin(), key_list.end());
+    relabelled[1].suite = "MLKEM1024-P521";
+    CHECK(KeyListHash(relabelled) != KeyListHash(key_list));
+    // Lengths are hashed, so bytes cannot move between the two parts of a key.
+    OpeningKey shifted = key_list[0];
+    shifted.mlkem.push_back(shifted.trad.front());
+    shifted.trad.erase(shifted.trad.begin());
+    CHECK(OpeningKeyHash(shifted) != OpeningKeyHash(key_list[0]));
+    t = a;
+    t.wraps[1].suite = "MLKEM1024-P521";
+    CHECK(TapeKeysHash(t) != h);
+    t = a;
+    t.wraps[0].C.push_back(t.wraps[0].E.front());
+    t.wraps[0].E.erase(t.wraps[0].E.begin());
+    CHECK(TapeKeysHash(t) != h);
+
+    CHECK(ValidSuiteName("MLKEM1024-P384") && ValidSuiteName("x"));
+    CHECK(!ValidSuiteName("") && !ValidSuiteName("has space") && !ValidSuiteName(std::string(65, 'a')) &&
+          !ValidSuiteName(std::string_view("a\0b", 3)));
 }
 
 // The whole life of one tape: start, two sessions, finish, public verification,
 // restore with each card. Returns nothing; everything is checked inside.
-static void test_tape_life(std::vector<SoftOpeningCard> &cards, std::span<const HybridPublicKey> key_list)
+static void test_tape_life(std::vector<SoftOpeningCard> &cards, std::span<const OpeningKey> key_list)
 {
     std::puts("-- one tape: start, two sessions, finish");
     SoftIssuerCard issuer = make_issuer(key_list, 16);
@@ -367,7 +408,7 @@ static void test_tape_life(std::vector<SoftOpeningCard> &cards, std::span<const 
     // ·· a second tape on the same card ··
     std::puts("-- a second tape: its own UUID, key pair and name key; key list replaced");
     SoftOpeningCard late_card(kClientPin, 4);
-    const std::vector<HybridPublicKey> new_list{key_list[0], late_card.PublicKey()};
+    const std::vector<OpeningKey> new_list{key_list[0], late_card.PublicKey()};
     issuer.Login(kAdminPin);
     issuer.LoadKeyList(new_list);
     issuer.Logout();
@@ -482,7 +523,146 @@ static void test_tape_life(std::vector<SoftOpeningCard> &cards, std::span<const 
     }
 }
 
-static void test_issuer_supply(std::span<const HybridPublicKey> key_list)
+// An opening card of a kind this build has no code for: it only says what it is.
+// Any operation on it would be a bug in the caller, so each one is counted.
+class ForeignOpeningCard final : public OpeningCard
+{
+public:
+    OpeningKey key{"MLKEM768-P256", std::vector<std::byte>(1184, std::byte{0x11}),
+                   std::vector<std::byte>(65, std::byte{0x04})};
+    int operations = 0;
+
+    OpeningKey PublicKey() override { return key; }
+    std::uint32_t UnwrapsRemaining() override { return 1; }
+    void Login(std::string_view) override { ++operations; }
+    void Logout() override {}
+    SecureBytes<kP384SharedSize> P384Agree(std::span<const std::byte, kP384PublicSize>) override
+    {
+        ++operations;
+        throw CardError(CardStatus::InvalidArgument, "foreign card: no P-384 key");
+    }
+    SecureBytes<kMlKemSharedSize> MlKemDecaps(std::span<const std::byte, kMlKemCiphertextSize>) override
+    {
+        ++operations;
+        throw CardError(CardStatus::InvalidArgument, "foreign card: no ML-KEM-1024 key");
+    }
+};
+
+static void test_foreign_wraps(std::vector<SoftOpeningCard> &cards, std::span<const OpeningKey> key_list)
+{
+    std::puts("-- suites: a tape may carry a wrap for a pairing this build does not know");
+    SoftIssuerCard issuer = make_issuer(key_list, 8);
+    ForeignOpeningCard foreign_card;
+
+    // A tape as a later writer might start it: our three cards, and between them
+    // one card of another kind, with other sizes.
+    TapeGenesis genesis;
+    genesis.issuer = issuer.PublicKey();
+    genesis.key_list_hash = KeyListHash(key_list);
+    genesis.keys = CreateTapeKeys(key_list);
+    KeyWrap foreign;
+    foreign.suite = foreign_card.key.suite;
+    foreign.recipient = OpeningKeyHash(foreign_card.key);
+    foreign.C.assign(1088, std::byte{0x5c});
+    foreign.E.assign(65, std::byte{0x04});
+    foreign.sealed.assign(96, std::byte{0x7e});
+    genesis.keys.wraps.insert(genesis.keys.wraps.begin() + 1, foreign);
+    const IssuerCard::NewTapeResult started = issuer.NewTape(TapeKeysHash(genesis.keys));
+    genesis.uuid = started.uuid;
+    genesis.signature = started.genesis_signature;
+
+    // The tape-start signature covers the foreign wrap: it is hashed without being understood.
+    CHECK(VerifyGenesis(genesis));
+    // And it survives the trip through JSON byte for byte.
+    const std::string json = GenesisToJson(genesis);
+    const auto back = GenesisFromJson(json);
+    CHECK(back && back->keys.wraps == genesis.keys.wraps && VerifyGenesis(*back));
+    CHECK(back && back->keys.wraps[1].suite == "MLKEM768-P256" && back->keys.wraps[1].C.size() == 1088);
+
+    // Our cards open their own wraps as before; the foreign wrap is not in their way.
+    for (std::size_t i = 0; i < cards.size(); ++i)
+    {
+        cards[i].Login(kClientPin);
+        CHECK(UnwrapTapeKey(cards[i], genesis.keys).status == UnwrapStatus::Ok);
+        cards[i].Logout();
+    }
+
+    // A card of the other kind is told plainly, and is not asked to do anything.
+    {
+        const UnwrapResult r = UnwrapTapeKey(foreign_card, genesis.keys);
+        CHECK(r.status == UnwrapStatus::UnsupportedSuite && !r.tape_secret);
+        CHECK(foreign_card.operations == 0);
+        ForeignOpeningCard stranger;
+        stranger.key.mlkem[0] ^= std::byte{0x01};
+        CHECK(UnwrapTapeKey(stranger, genesis.keys).status == UnwrapStatus::NotARecipient);
+    }
+
+    // A tag cannot be changed after the fact: the signature is over the tags too.
+    {
+        TapeGenesis g = genesis;
+        g.keys.wraps[1].suite = "MLKEM768-P384"; // the foreign wrap renamed
+        CHECK(!VerifyGenesis(g));
+        g = genesis;
+        g.keys.wraps[0].suite = "MLKEM768-P256"; // one of ours renamed
+        CHECK(!VerifyGenesis(g));
+
+        // A wrap for our card under another tag, or with parts of the wrong size,
+        // is damage. The card is not asked to work on it.
+        cards[0].Login(kClientPin);
+        const std::uint32_t before = cards[0].UnwrapsRemaining();
+        CHECK(UnwrapTapeKey(cards[0], g.keys).status == UnwrapStatus::Damaged);
+        g = genesis;
+        g.keys.wraps[0].C.pop_back();
+        CHECK(UnwrapTapeKey(cards[0], g.keys).status == UnwrapStatus::Damaged);
+        g = genesis;
+        g.keys.wraps[0].E.push_back(std::byte{0});
+        CHECK(UnwrapTapeKey(cards[0], g.keys).status == UnwrapStatus::Damaged);
+        g = genesis;
+        g.keys.wraps[0].sealed.clear();
+        CHECK(UnwrapTapeKey(cards[0], g.keys).status == UnwrapStatus::Damaged);
+        CHECK(cards[0].UnwrapsRemaining() == before);
+        cards[0].Logout();
+    }
+
+    // In JSON a wrap must have a usable tag.
+    {
+        std::string bad = json;
+        const auto at = bad.find("MLKEM768-P256");
+        CHECK(at != std::string::npos);
+        bad.replace(at, 13, "MLKEM768 P256");
+        CHECK(!GenesisFromJson(bad));
+        bad = json;
+        bad.replace(bad.find("\"suite\""), 7, "\"suitE\"");
+        CHECK(!GenesisFromJson(bad));
+    }
+
+    // The issuer card stores a key list as it is, whatever the suites, but not nonsense.
+    std::puts("-- suites: the issuer card stores any well-formed list; the writer decides what it can wrap to");
+    {
+        std::vector<OpeningKey> mixed(key_list.begin(), key_list.end());
+        mixed.push_back(foreign_card.key);
+        issuer.Login(kAdminPin);
+        issuer.LoadKeyList(mixed);
+        CHECK(issuer.KeyList() == mixed);
+        std::vector<OpeningKey> nonsense = mixed;
+        nonsense[0].suite = "has space";
+        CHECK_CARD_ERROR(issuer.LoadKeyList(nonsense), CardStatus::InvalidArgument);
+        nonsense = mixed;
+        nonsense[3].trad.clear();
+        CHECK_CARD_ERROR(issuer.LoadKeyList(nonsense), CardStatus::InvalidArgument);
+        CHECK(issuer.KeyList() == mixed); // a refused list changes nothing
+        issuer.Logout();
+
+        // This writer cannot wrap to the fourth card, so it starts no tape at all,
+        // and the card's signature supply is untouched.
+        const std::uint32_t before = issuer.Remaining();
+        const std::size_t tapes = issuer.Ledger().size();
+        CHECK_THROWS(StartTape(issuer));
+        CHECK(issuer.Remaining() == before && issuer.Ledger().size() == tapes);
+    }
+}
+
+static void test_issuer_supply(std::span<const OpeningKey> key_list)
 {
     std::puts("-- issuer card: the signature supply runs out and nothing else changes");
     SoftIssuerCard issuer = make_issuer(key_list, 2);
@@ -520,7 +700,9 @@ static void test_opening_card_rules()
 {
     std::puts("-- opening card: PIN gate and lifetime unwrap limit");
     SoftOpeningCard card(kClientPin, 1);
-    const HybridPublicKey pub = card.PublicKey(); // readable without the PIN
+    const OpeningKey card_key = card.PublicKey(); // readable without the PIN
+    CHECK(card_key.suite == kSuiteMlKem1024P384);
+    const HybridPublicKey pub = SupportedOpeningKey(card_key).value();
     const HybridEncapsulation enc = HybridEncaps(pub);
 
     CHECK_CARD_ERROR(card.P384Agree(enc.E), CardStatus::PinRequired);
@@ -549,7 +731,7 @@ static void test_opening_card_rules()
 
     // A used-up card reports the limit through the restore path as well.
     card.Login(kClientPin);
-    const std::array<HybridPublicKey, 1> list{pub};
+    const std::array<OpeningKey, 1> list{card_key};
     const TapeKeys keys = CreateTapeKeys(list);
     CHECK_CARD_ERROR(UnwrapTapeKey(card, keys), CardStatus::UnwrapLimitReached);
 }
@@ -563,15 +745,16 @@ int main()
     cards.reserve(3);
     for (int i = 0; i < 3; ++i)
         cards.emplace_back(kClientPin, 16);
-    std::vector<HybridPublicKey> key_list;
+    std::vector<OpeningKey> key_list;
     for (SoftOpeningCard &card : cards)
         key_list.push_back(card.PublicKey());
-    CHECK(HybridPublicHash(key_list[0]) != HybridPublicHash(key_list[1]));
+    CHECK(OpeningKeyHash(key_list[0]) != OpeningKeyHash(key_list[1]));
 
     test_signed_message_layout();
     test_pin_rules();
     test_issuer_lifecycle(key_list);
     test_key_wraps(key_list);
+    test_foreign_wraps(cards, key_list);
     test_tape_life(cards, key_list);
     test_issuer_supply(key_list);
     test_opening_card_rules();

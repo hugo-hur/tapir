@@ -336,7 +336,7 @@ static void test_tape()
     cards.reserve(2);
     cards.emplace_back(kClientPin, 8);
     cards.emplace_back(kClientPin, 8);
-    const std::vector<HybridPublicKey> key_list{cards[0].PublicKey(), cards[1].PublicKey()};
+    const std::vector<OpeningKey> key_list{cards[0].PublicKey(), cards[1].PublicKey()};
     SoftIssuerCard issuer(kAdminPin, 16);
     issuer.Login(kAdminPin);
     issuer.GenerateKeys();
@@ -430,7 +430,8 @@ static void test_tape()
         h.block_factor = 40;
         CHECK(VerifyHeader(h) == HeaderStatus::BadSignature);
         h = header1;
-        h.session.E = genesis.keys.wraps[0].E; // another valid point: the session would derive other keys
+        std::copy(genesis.keys.wraps[0].E.begin(), genesis.keys.wraps[0].E.end(),
+                  h.session.E.begin()); // another valid point: the session would derive other keys
         CHECK(VerifyHeader(h) == HeaderStatus::BadSignature);
         h = header1;
         h.session.C[5] ^= std::byte{0x01};

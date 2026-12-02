@@ -115,15 +115,49 @@ namespace tapir::security
     [[nodiscard]] bool VerifyCardSignature(const IssuerPublicKey &key, std::span<const std::byte> message,
                                            const CardSignature &signature);
 
+    // ── opening-card public keys ─────────────────────────────────────────────────
+    //
+    // An opening card's public key, tagged with the key-exchange pairing ("suite")
+    // it belongs to. The tag is what lets one tape be wrapped to cards of
+    // different kinds: writer and reader look at the tag before they touch the
+    // bytes, and a suite they do not know is carried along as it is instead of
+    // being misread. The names are the labels of the IETF composite ML-KEM
+    // pairings, which all share one combiner.
+    //
+    // This build makes and opens wraps for one suite only. That is also its
+    // policy: a tape's secret is only as safe as its weakest wrap, so a writer
+    // must not wrap to a pairing it has not been told to accept.
+    inline constexpr std::string_view kSuiteMlKem1024P384 = "MLKEM1024-P384";
+
+    struct OpeningKey
+    {
+        std::string suite;
+        std::vector<std::byte> mlkem; // the ML-KEM public key
+        std::vector<std::byte> trad;  // the traditional (elliptic-curve) public key
+        friend bool operator==(const OpeningKey &, const OpeningKey &) = default;
+    };
+
+    // A usable tag: 1 to 64 printable ASCII characters without spaces.
+    bool ValidSuiteName(std::string_view suite) noexcept;
+
+    // Tag one of this build's hybrid keys with its suite.
+    OpeningKey MakeOpeningKey(const HybridPublicKey &key);
+    // The key in the form the primitives take. Empty if the suite is not one this
+    // build supports, or the parts do not have that suite's sizes.
+    std::optional<HybridPublicKey> SupportedOpeningKey(const OpeningKey &key);
+
     // ── what the issuer card signs ───────────────────────────────────────────────
     // The exact bytes, shared by cards and verifiers (rules in byte_writer.hpp).
 
     // SHA-256 of a hybrid public key (ML-KEM part, then P-384 part): the short name
-    // of an opening card or of a tape's key.
+    // of a tape's key.
     Hash HybridPublicHash(const HybridPublicKey &key);
 
-    // SHA-256 over the client's whole key list, in order.
-    Hash KeyListHash(std::span<const HybridPublicKey> key_list);
+    // SHA-256 over a tagged opening-card key: how a wrap names the card it is for.
+    Hash OpeningKeyHash(const OpeningKey &key);
+
+    // SHA-256 over the client's whole key list, in order, tags included.
+    Hash KeyListHash(std::span<const OpeningKey> key_list);
 
     // Tape start: "tapir/v2/genesis" ‖ uuid ‖ H(key list) ‖ H(tape public key and wraps).
     std::vector<std::byte> GenesisMessage(const TapeUuid &uuid, const Hash &key_list_hash,
@@ -146,8 +180,9 @@ namespace tapir::security
         // ·· no PIN: these work whenever the card is plugged in ··
 
         virtual IssuerPublicKey PublicKey() = 0;
-        // The client's opening-card public keys, as loaded by the provider.
-        virtual std::vector<HybridPublicKey> KeyList() = 0;
+        // The client's opening-card public keys, as loaded by the provider. The
+        // card stores them as they are; it does not need to know their suites.
+        virtual std::vector<OpeningKey> KeyList() = 0;
         // Signatures the key can still make. Each NewTape, BeginSession and Finish uses one.
         virtual std::uint32_t Remaining() = 0;
 
@@ -199,7 +234,7 @@ namespace tapir::security
         // Make the signing key and the card secret inside the card. Once.
         virtual IssuerPublicKey GenerateKeys() = 0;
         // Replace the client's key list. Affects tapes started afterwards only.
-        virtual void LoadKeyList(std::span<const HybridPublicKey> key_list) = 0;
+        virtual void LoadKeyList(std::span<const OpeningKey> key_list) = 0;
     };
 
     // ── an opening card ──────────────────────────────────────────────────────────
@@ -213,7 +248,7 @@ namespace tapir::security
         virtual ~OpeningCard() = default;
 
         // ·· no PIN ··
-        virtual HybridPublicKey PublicKey() = 0;
+        virtual OpeningKey PublicKey() = 0;
         // ML-KEM decapsulations the card will still do in its lifetime. The limit
         // exists because the ML-KEM half runs as applet code, which the chip does
         // not protect against power analysis; such attacks need many runs.
@@ -260,7 +295,7 @@ namespace tapir::security
         SoftIssuerCard(std::string_view admin_pin, std::uint32_t supply);
 
         IssuerPublicKey PublicKey() override;
-        std::vector<HybridPublicKey> KeyList() override;
+        std::vector<OpeningKey> KeyList() override;
         std::uint32_t Remaining() override;
         std::vector<LedgerEntry> Ledger() override;
         SecureBytes<kKeySize> NameKey(const TapeUuid &uuid) override;
@@ -271,7 +306,7 @@ namespace tapir::security
         void Login(std::string_view admin_pin) override;
         void Logout() override;
         IssuerPublicKey GenerateKeys() override;
-        void LoadKeyList(std::span<const HybridPublicKey> key_list) override;
+        void LoadKeyList(std::span<const OpeningKey> key_list) override;
 
     private:
         struct Keys
@@ -295,7 +330,7 @@ namespace tapir::security
         std::uint32_t supply_;
         std::uint32_t next_number_ = 0;
         std::optional<Keys> keys_;
-        std::vector<HybridPublicKey> key_list_;
+        std::vector<OpeningKey> key_list_;
         std::map<TapeUuid, TapeState> tapes_;
         std::vector<TapeUuid> tape_order_; // ledger order = order of creation
     };
@@ -307,7 +342,7 @@ namespace tapir::security
         // number of ML-KEM decapsulations.
         SoftOpeningCard(std::string_view pin, std::uint32_t unwrap_limit);
 
-        HybridPublicKey PublicKey() override;
+        OpeningKey PublicKey() override;
         std::uint32_t UnwrapsRemaining() override;
         void Login(std::string_view pin) override;
         void Logout() override;

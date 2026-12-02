@@ -169,7 +169,7 @@ static void test_tape()
     cards.reserve(2);
     cards.emplace_back(kClientPin, 8);
     cards.emplace_back(kClientPin, 8);
-    const std::vector<HybridPublicKey> key_list{cards[0].PublicKey(), cards[1].PublicKey()};
+    const std::vector<OpeningKey> key_list{cards[0].PublicKey(), cards[1].PublicKey()};
     SoftIssuerCard issuer(kAdminPin, 16);
     issuer.Login(kAdminPin);
     issuer.GenerateKeys();
