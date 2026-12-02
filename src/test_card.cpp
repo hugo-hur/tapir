@@ -189,7 +189,7 @@ static void test_key_wraps(std::span<const HybridPublicKey> key_list)
     CHECK(a.wraps.size() == key_list.size());
     for (std::size_t i = 0; i < key_list.size(); ++i)
         CHECK(a.wraps[i].recipient == HybridPublicHash(key_list[i]));
-    CHECK(a.tape_pub.p521 != b.tape_pub.p521); // every tape gets its own key pair
+    CHECK(a.tape_pub.p384 != b.tape_pub.p384); // every tape gets its own key pair
     CHECK(a.wraps[0] != b.wraps[0]);
     CHECK(a.wraps[0].sealed != a.wraps[1].sealed);
 
@@ -220,7 +220,7 @@ static void test_key_wraps(std::span<const HybridPublicKey> key_list)
 
     // A key list entry that is not a valid key is refused when wrapping.
     std::vector<HybridPublicKey> bad(key_list.begin(), key_list.end());
-    bad[1].p521[40] ^= std::byte{0x01}; // no longer a point on the curve
+    bad[1].p384[40] ^= std::byte{0x01}; // no longer a point on the curve
     CHECK_THROWS(CreateTapeKeys(bad));
 }
 
@@ -254,7 +254,7 @@ static void test_tape_life(std::vector<SoftOpeningCard> &cards, std::span<const 
         g.keys.wraps[1].sealed[0] ^= std::byte{0x01};
         CHECK(!VerifyGenesis(g));
         g = genesis;
-        g.keys.tape_pub.p521[10] ^= std::byte{0x01};
+        g.keys.tape_pub.p384[10] ^= std::byte{0x01};
         CHECK(!VerifyGenesis(g));
         g = genesis;
         g.signature.number += 1; // the running number is part of what is signed
@@ -468,7 +468,7 @@ static void test_tape_life(std::vector<SoftOpeningCard> &cards, std::span<const 
         damaged.wraps[1].recipient = genesis.keys.wraps[1].recipient;
         CHECK(UnwrapTapeKey(card, damaged).status == UnwrapStatus::Damaged);
 
-        // A P-521 part that is not a point on the curve: the card refuses it, and
+        // A P-384 part that is not a point on the curve: the card refuses it, and
         // that happens before it spends an ML-KEM decapsulation.
         damaged = genesis.keys;
         damaged.wraps[1].E[60] ^= std::byte{0x01};
@@ -523,29 +523,29 @@ static void test_opening_card_rules()
     const HybridPublicKey pub = card.PublicKey(); // readable without the PIN
     const HybridEncapsulation enc = HybridEncaps(pub);
 
-    CHECK_CARD_ERROR(card.P521Agree(enc.E), CardStatus::PinRequired);
+    CHECK_CARD_ERROR(card.P384Agree(enc.E), CardStatus::PinRequired);
     CHECK_CARD_ERROR(card.MlKemDecaps(enc.C), CardStatus::PinRequired);
     CHECK_CARD_ERROR(card.Login("0000"), CardStatus::WrongPin);
     CHECK(card.UnwrapsRemaining() == 1);
 
     card.Login(kClientPin);
     // The two raw answers, combined outside the card, give the sender's secret.
-    const auto ss_p521 = card.P521Agree(enc.E);
+    const auto ss_p384 = card.P384Agree(enc.E);
     const auto ss_mlkem = card.MlKemDecaps(enc.C);
-    CHECK(same_key(HybridCombine(ss_mlkem.span(), ss_p521.span(), enc.E, pub.p521), enc.shared));
+    CHECK(same_key(HybridCombine(ss_mlkem.span(), ss_p384.span(), enc.E, pub.p384), enc.shared));
     CHECK(card.UnwrapsRemaining() == 0);
 
-    // The limit counts ML-KEM decapsulations; the P-521 half is not limited.
+    // The limit counts ML-KEM decapsulations; the P-384 half is not limited.
     CHECK_CARD_ERROR(card.MlKemDecaps(enc.C), CardStatus::UnwrapLimitReached);
-    CHECK(ConstantTimeEqual(card.P521Agree(enc.E).span(), ss_p521.span()));
+    CHECK(ConstantTimeEqual(card.P384Agree(enc.E).span(), ss_p384.span()));
 
     // A point that is not on the curve is refused.
     auto off_curve = enc.E;
     off_curve[70] ^= std::byte{0x01};
-    CHECK_CARD_ERROR(card.P521Agree(off_curve), CardStatus::InvalidArgument);
+    CHECK_CARD_ERROR(card.P384Agree(off_curve), CardStatus::InvalidArgument);
 
     card.Logout();
-    CHECK_CARD_ERROR(card.P521Agree(enc.E), CardStatus::PinRequired);
+    CHECK_CARD_ERROR(card.P384Agree(enc.E), CardStatus::PinRequired);
 
     // A used-up card reports the limit through the restore path as well.
     card.Login(kClientPin);

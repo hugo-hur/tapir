@@ -57,17 +57,17 @@ namespace tapir::security
 
     Hash HybridPublicHash(const HybridPublicKey &key)
     {
-        ByteWriter w(kMlKemPublicSize + kP521PublicSize);
-        w.Bytes(key.mlkem).Bytes(key.p521);
+        ByteWriter w(kMlKemPublicSize + kP384PublicSize);
+        w.Bytes(key.mlkem).Bytes(key.p384);
         return Sha256Of(w.View());
     }
 
     Hash KeyListHash(std::span<const HybridPublicKey> key_list)
     {
-        ByteWriter w(32 + key_list.size() * (kMlKemPublicSize + kP521PublicSize));
+        ByteWriter w(32 + key_list.size() * (kMlKemPublicSize + kP384PublicSize));
         w.Label("tapir/v2/key-list").U32(static_cast<std::uint32_t>(key_list.size()));
         for (const HybridPublicKey &k : key_list)
-            w.Bytes(k.mlkem).Bytes(k.p521);
+            w.Bytes(k.mlkem).Bytes(k.p384);
         return Sha256Of(w.View());
     }
 
@@ -267,17 +267,17 @@ namespace tapir::security
 
     void SoftOpeningCard::Logout() { pin_.Reset(); }
 
-    SecureBytes<kP521SharedSize> SoftOpeningCard::P521Agree(std::span<const std::byte, kP521PublicSize> point)
+    SecureBytes<kP384SharedSize> SoftOpeningCard::P384Agree(std::span<const std::byte, kP384PublicSize> point)
     {
         pin_.Require();
         try
         {
-            return P521Shared(keys_.secret.p521.span(), point);
+            return P384Shared(keys_.secret.p384.span(), point);
         }
         catch (const CryptoError &)
         {
             // The only input-dependent failure of the agreement is a bad point.
-            throw CardError(CardStatus::InvalidArgument, "opening card: not a valid P-521 point");
+            throw CardError(CardStatus::InvalidArgument, "opening card: not a valid P-384 point");
         }
     }
 

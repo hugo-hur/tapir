@@ -9,7 +9,7 @@
 //   * a label is ASCII followed by one zero byte, so no label is a prefix of another;
 //   * integers are big-endian and fixed width;
 //   * everything else is appended as raw bytes of a fixed, known size;
-//   * where a value has an ML-KEM part and a P-521 part, the ML-KEM part comes
+//   * where a value has an ML-KEM part and a P-384 part, the ML-KEM part comes
 //     first, as in the IETF composite ML-KEM serialisation.
 
 #ifndef TAPIR_BYTE_WRITER_HPP

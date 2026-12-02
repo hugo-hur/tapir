@@ -20,26 +20,26 @@ namespace tapir::security
 
         constexpr std::string_view kWrapLabel = "tapir/v2/wrap";
 
-        // The tape's secret key as it is wrapped: P-521 scalar ‖ ML-KEM seed.
+        // The tape's secret key as it is wrapped: P-384 scalar ‖ ML-KEM seed.
         SecureBytes<kHybridSecretSize> SerialiseSecret(const HybridSecretKey &secret)
         {
             SecureBytes<kHybridSecretSize> out;
-            std::copy_n(secret.p521.data(), kP521SecretSize, out.data());
-            std::copy_n(secret.mlkem_seed.data(), kMlKemSeedSize, out.data() + kP521SecretSize);
+            std::copy_n(secret.p384.data(), kP384SecretSize, out.data());
+            std::copy_n(secret.mlkem_seed.data(), kMlKemSeedSize, out.data() + kP384SecretSize);
             return out;
         }
 
         HybridSecretKey ParseSecret(std::span<const std::byte, kHybridSecretSize> bytes)
         {
             HybridSecretKey secret;
-            std::copy_n(bytes.data(), kP521SecretSize, secret.p521.data());
-            std::copy_n(bytes.data() + kP521SecretSize, kMlKemSeedSize, secret.mlkem_seed.data());
+            std::copy_n(bytes.data(), kP384SecretSize, secret.p384.data());
+            std::copy_n(bytes.data() + kP384SecretSize, kMlKemSeedSize, secret.mlkem_seed.data());
             return secret;
         }
 
         bool SamePublicKey(const HybridPublicKey &a, const HybridPublicKey &b)
         {
-            return a.p521 == b.p521 && a.mlkem == b.mlkem;
+            return a.p384 == b.p384 && a.mlkem == b.mlkem;
         }
 
         // Session keys are bound to the tape and the session number as well as to
@@ -111,8 +111,8 @@ namespace tapir::security
 
     Hash TapeKeysHash(const TapeKeys &keys)
     {
-        ByteWriter w(64 + kMlKemPublicSize + kP521PublicSize + keys.wraps.size() * sizeof(KeyWrap));
-        w.Label("tapir/v2/tape-keys").Bytes(keys.tape_pub.mlkem).Bytes(keys.tape_pub.p521);
+        ByteWriter w(64 + kMlKemPublicSize + kP384PublicSize + keys.wraps.size() * sizeof(KeyWrap));
+        w.Label("tapir/v2/tape-keys").Bytes(keys.tape_pub.mlkem).Bytes(keys.tape_pub.p384);
         w.U32(static_cast<std::uint32_t>(keys.wraps.size()));
         for (const KeyWrap &wrap : keys.wraps)
             w.Bytes(wrap.recipient).Bytes(wrap.C).Bytes(wrap.E).Bytes(wrap.sealed);
@@ -226,12 +226,12 @@ namespace tapir::security
         if (wrap == keys.wraps.end())
             return UnwrapResult{UnwrapStatus::NotARecipient, std::nullopt};
 
-        // The P-521 half first: a damaged point is refused there, before the card
+        // The P-384 half first: a damaged point is refused there, before the card
         // spends one of its limited ML-KEM decapsulations.
-        std::optional<SecureBytes<kP521SharedSize>> ss_p521;
+        std::optional<SecureBytes<kP384SharedSize>> ss_p384;
         try
         {
-            ss_p521.emplace(card.P521Agree(wrap->E));
+            ss_p384.emplace(card.P384Agree(wrap->E));
         }
         catch (const CardError &e)
         {
@@ -241,7 +241,7 @@ namespace tapir::security
         }
         const SecureBytes<kMlKemSharedSize> ss_mlkem = card.MlKemDecaps(wrap->C);
 
-        const SecureBytes<kKeySize> shared = HybridCombine(ss_mlkem.span(), ss_p521->span(), wrap->E, card_pub.p521);
+        const SecureBytes<kKeySize> shared = HybridCombine(ss_mlkem.span(), ss_p384->span(), wrap->E, card_pub.p384);
         const SecureBytes<kKeySize> wrap_key = DeriveKey(shared.span(), kWrapLabel);
 
         SecureBytes<kHybridSecretSize> opened;

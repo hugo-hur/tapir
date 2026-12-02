@@ -98,7 +98,7 @@ namespace tapir::security
         Statement statement;
         std::uint32_t manifest_tape_file = 0;            // where this session's own manifest lies
         std::array<std::byte, kMlKemCiphertextSize> C{}; // the session's encapsulation to the tape key,
-        std::array<std::byte, kP521PublicSize> E{};      //   needed to open its file list
+        std::array<std::byte, kP384PublicSize> E{};      //   needed to open its file list
         std::vector<NameTag> name_tags;                  // every file and directory it created
         std::vector<NameTag> deleted_tags;               // every path it deleted
         std::vector<std::byte> entries_ct;               // SealEntries(...)

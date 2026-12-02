@@ -44,12 +44,12 @@ namespace tapir::security
 {
     // ── tape start ───────────────────────────────────────────────────────────────
 
-    // The tape's secret key (P-521 scalar ‖ ML-KEM seed) encrypted for one opening card.
+    // The tape's secret key (P-384 scalar ‖ ML-KEM seed) encrypted for one opening card.
     struct KeyWrap
     {
         Hash recipient{};                                                // HybridPublicHash of the card
         std::array<std::byte, kMlKemCiphertextSize> C{};                 // hybrid encapsulation to the card,
-        std::array<std::byte, kP521PublicSize> E{};                      //   ML-KEM part and P-521 part
+        std::array<std::byte, kP384PublicSize> E{};                      //   ML-KEM part and P-384 part
         std::array<std::byte, kHybridSecretSize + kGcmTagSize> sealed{}; // AES-256-GCM(k, tape secret)
         friend bool operator==(const KeyWrap &, const KeyWrap &) = default;
     };
@@ -99,7 +99,7 @@ namespace tapir::security
         std::array<std::byte, kSlhDsaPublicSize> signer_pub{};   // s_pub
         CardSignature certificate;                               // the card's signature on this session key
         std::array<std::byte, kMlKemCiphertextSize> C{};         // encapsulation to the tape's public key,
-        std::array<std::byte, kP521PublicSize> E{};              //   ML-KEM part and P-521 part
+        std::array<std::byte, kP384PublicSize> E{};              //   ML-KEM part and P-384 part
     };
 
     // A session in progress. Lives in the writer's memory only; the secrets are
@@ -151,7 +151,7 @@ namespace tapir::security
     };
 
     // Open the tape's secret key with one opening card. The card must be logged
-    // in. Costs the card one P-521 agreement and one ML-KEM decapsulation.
+    // in. Costs the card one P-384 agreement and one ML-KEM decapsulation.
     // CardError passes through (PIN missing, unwrap limit reached).
     UnwrapResult UnwrapTapeKey(OpeningCard &card, const TapeKeys &keys);
 
@@ -163,7 +163,7 @@ namespace tapir::security
 
     // The keys of one session, from the tape's secret key. A record that was not
     // made for this tape yields unrelated keys, which then fail to decrypt.
-    // Throws CryptoError if the record's P-521 part is not a point on the curve.
+    // Throws CryptoError if the record's P-384 part is not a point on the curve.
     SessionReadKeys OpenSession(const HybridSecretKey &tape_secret, const HybridPublicKey &tape_pub,
                                 const TapeUuid &uuid, const SessionRecord &record);
 

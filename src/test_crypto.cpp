@@ -290,33 +290,33 @@ static void test_gcm_tamper()
     CHECK_THROWS((void)AesGcmOpen(key, nonce, aad, std::span<const std::byte>(sealed).first(8), std::span<std::byte>{}));
 }
 
-// ── P-521 ─────────────────────────────────────────────────────────────────────
+// ── P-384 ─────────────────────────────────────────────────────────────────────
 
-static void test_p521()
+static void test_p384()
 {
-    std::puts("-- P-521: generated pairs agree, invalid points are refused");
-    const auto a = P521Generate();
-    const auto b = P521Generate();
+    std::puts("-- P-384: generated pairs agree, invalid points are refused");
+    const auto a = P384Generate();
+    const auto b = P384Generate();
     CHECK(a.pub[0] == std::byte{0x04}); // uncompressed point
-    CHECK(P521Public(a.secret.span()) == a.pub); // the secret alone reproduces the public point
+    CHECK(P384Public(a.secret.span()) == a.pub); // the secret alone reproduces the public point
     CHECK(a.pub != b.pub);
-    const auto ab = P521Shared(a.secret.span(), b.pub);
-    const auto ba = P521Shared(b.secret.span(), a.pub);
+    const auto ab = P384Shared(a.secret.span(), b.pub);
+    const auto ba = P384Shared(b.secret.span(), a.pub);
     CHECK(ConstantTimeEqual(ab.span(), ba.span()));
     CHECK(!all_zero(ab.span()));
 
     auto off_curve = b.pub;
-    off_curve[kP521PublicSize - 1] ^= std::byte{0x01};
-    CHECK_THROWS(P521Shared(a.secret.span(), off_curve));
-    std::array<std::byte, kP521PublicSize> garbage{};
-    CHECK_THROWS(P521Shared(a.secret.span(), garbage));
+    off_curve[kP384PublicSize - 1] ^= std::byte{0x01};
+    CHECK_THROWS(P384Shared(a.secret.span(), off_curve));
+    std::array<std::byte, kP384PublicSize> garbage{};
+    CHECK_THROWS(P384Shared(a.secret.span(), garbage));
 
     // Secret scalars outside [1, order - 1] have no public key.
-    const std::array<std::byte, kP521SecretSize> zero_secret{};
-    CHECK_THROWS(P521Public(zero_secret));
-    std::array<std::byte, kP521SecretSize> too_big;
+    const std::array<std::byte, kP384SecretSize> zero_secret{};
+    CHECK_THROWS(P384Public(zero_secret));
+    std::array<std::byte, kP384SecretSize> too_big;
     too_big.fill(std::byte{0xff});
-    CHECK_THROWS(P521Public(too_big));
+    CHECK_THROWS(P384Public(too_big));
 }
 
 // ── ML-KEM-1024 ───────────────────────────────────────────────────────────────
@@ -364,14 +364,14 @@ static void test_mlkem_known_answer()
     CHECK(to_hex(MlKemDecaps(seed, ct).span()) == tv::kMlKem1024Shared);
 }
 
-// ── hybrid: P-521 + ML-KEM-1024 ───────────────────────────────────────────────
+// ── hybrid: P-384 + ML-KEM-1024 ───────────────────────────────────────────────
 
 static void test_hybrid_session()
 {
     std::puts("-- hybrid: a session encapsulates to its tape key; either half tampered changes the key");
     const auto tape = HybridGenerate();
     const auto pub_again = HybridPublic(tape.secret);
-    CHECK(pub_again.p521 == tape.pub.p521 && pub_again.mlkem == tape.pub.mlkem);
+    CHECK(pub_again.p384 == tape.pub.p384 && pub_again.mlkem == tape.pub.mlkem);
 
     const auto enc = HybridEncaps(tape.pub);
     const auto ss = HybridDecaps(tape.secret, tape.pub, enc.E, enc.C);
@@ -387,12 +387,12 @@ static void test_hybrid_session()
     auto badC = enc.C;
     badC[0] ^= std::byte{0x01};
     CHECK(!ConstantTimeEqual(HybridDecaps(tape.secret, tape.pub, enc.E, badC).span(), enc.shared.span()));
-    // Tamper with the P-521 half only (another valid point).
-    const auto other = P521Generate();
+    // Tamper with the P-384 half only (another valid point).
+    const auto other = P384Generate();
     CHECK(!ConstantTimeEqual(HybridDecaps(tape.secret, tape.pub, other.pub, enc.C).span(), enc.shared.span()));
     // A point that is not on the curve is refused outright.
     auto off_curve = enc.E;
-    off_curve[kP521PublicSize - 1] ^= std::byte{0x01};
+    off_curve[kP384PublicSize - 1] ^= std::byte{0x01};
     CHECK_THROWS(HybridDecaps(tape.secret, tape.pub, off_curve, enc.C));
     // Another tape's key cannot open it.
     const auto stranger = HybridGenerate();
@@ -409,23 +409,23 @@ static void test_hybrid_session()
 
 static void test_hybrid_combiner()
 {
-    std::puts("-- hybrid combiner: SHA3-256(mlkemSS ‖ tradSS ‖ tradCT ‖ tradPK ‖ \"MLKEM1024-P521\")");
+    std::puts("-- hybrid combiner: SHA3-256(mlkemSS ‖ tradSS ‖ tradCT ‖ tradPK ‖ \"MLKEM1024-P384\")");
     // The combiner must be exactly the composite ML-KEM one. Rebuild its input by
     // hand, in the specified order, and hash it with OpenSSL directly.
     const auto ss_mlkem = filled(kMlKemSharedSize, 0x11);
-    const auto ss_p521 = filled(kP521SharedSize, 0x22);
-    const auto E = filled(kP521PublicSize, 0x33);
-    const auto pk = filled(kP521PublicSize, 0x44);
+    const auto ss_p384 = filled(kP384SharedSize, 0x22);
+    const auto E = filled(kP384PublicSize, 0x33);
+    const auto pk = filled(kP384PublicSize, 0x44);
     const std::span<const std::byte, kMlKemSharedSize> s1(ss_mlkem);
-    const std::span<const std::byte, kP521SharedSize> s2(ss_p521);
-    const std::span<const std::byte, kP521PublicSize> e(E), p(pk);
+    const std::span<const std::byte, kP384SharedSize> s2(ss_p384);
+    const std::span<const std::byte, kP384PublicSize> e(E), p(pk);
 
     std::vector<std::byte> input;
-    const auto label = AsBytes("MLKEM1024-P521");
+    const auto label = AsBytes("MLKEM1024-P384");
     for (const std::span<const std::byte> part : {std::span<const std::byte>(s1), std::span<const std::byte>(s2),
                                                   std::span<const std::byte>(e), std::span<const std::byte>(p), label})
         input.insert(input.end(), part.begin(), part.end());
-    CHECK(input.size() == 32 + 66 + 133 + 133 + 14);
+    CHECK(input.size() == 32 + 48 + 97 + 97 + 14);
 
     std::array<std::byte, 32> expect;
     unsigned int len = 0;
@@ -435,46 +435,46 @@ static void test_hybrid_combiner()
 
     // Every input matters: swapping the two points or changing one byte changes the result.
     CHECK(!ConstantTimeEqual(HybridCombine(s1, s2, p, e).span(), expect));
-    auto ss_p521_b = ss_p521;
-    ss_p521_b[65] ^= std::byte{0x01};
-    CHECK(!ConstantTimeEqual(HybridCombine(s1, std::span<const std::byte, kP521SharedSize>(ss_p521_b), e, p).span(),
+    auto ss_p384_b = ss_p384;
+    ss_p384_b.back() ^= std::byte{0x01};
+    CHECK(!ConstantTimeEqual(HybridCombine(s1, std::span<const std::byte, kP384SharedSize>(ss_p384_b), e, p).span(),
                              expect));
 
     // What a PC does with a card: the card returns the two secrets, the PC combines.
     const auto card = HybridGenerate();
     const auto enc = HybridEncaps(card.pub);
-    const auto from_card_ec = P521Shared(card.secret.p521.span(), enc.E);
+    const auto from_card_ec = P384Shared(card.secret.p384.span(), enc.E);
     const auto from_card_pq = MlKemDecaps(card.secret.mlkem_seed.span(), enc.C);
-    CHECK(ConstantTimeEqual(HybridCombine(from_card_pq.span(), from_card_ec.span(), enc.E, card.pub.p521).span(),
+    CHECK(ConstantTimeEqual(HybridCombine(from_card_pq.span(), from_card_ec.span(), enc.E, card.pub.p384).span(),
                             enc.shared.span()));
 }
 
 static void test_hybrid_known_answer()
 {
-    std::puts("-- hybrid: IETF test vector for id-MLKEM1024-ECDH-P521-SHA3-256");
+    std::puts("-- hybrid: IETF test vector for id-MLKEM1024-ECDH-P384-SHA3-256");
     namespace tv = tapir::test_vectors;
     const auto seed = arr_from_hex<kMlKemSeedSize>(tv::kCompositeMlKemSeed);
-    const auto scalar = arr_from_hex<kP521SecretSize>(tv::kCompositeP521Secret);
-    const HybridSecretKey secret{SecureBytes<kP521SecretSize>(std::span<const std::byte, kP521SecretSize>(scalar)),
+    const auto scalar = arr_from_hex<kP384SecretSize>(tv::kCompositeP384Secret);
+    const HybridSecretKey secret{SecureBytes<kP384SecretSize>(std::span<const std::byte, kP384SecretSize>(scalar)),
                                  SecureBytes<kMlKemSeedSize>(std::span<const std::byte, kMlKemSeedSize>(seed))};
-    const HybridPublicKey pub{arr_from_hex<kP521PublicSize>(tv::kCompositeP521Public),
+    const HybridPublicKey pub{arr_from_hex<kP384PublicSize>(tv::kCompositeP384Public),
                               arr_from_hex<kMlKemPublicSize>(tv::kCompositeMlKemPublic)};
-    const auto E = arr_from_hex<kP521PublicSize>(tv::kCompositeP521Ciphertext);
+    const auto E = arr_from_hex<kP384PublicSize>(tv::kCompositeP384Ciphertext);
     const auto C = arr_from_hex<kMlKemCiphertextSize>(tv::kCompositeMlKemCiphertext);
 
     // The vector's private key really belongs to its public key, in both halves.
     const auto derived = HybridPublic(secret);
-    CHECK(derived.p521 == pub.p521);
+    CHECK(derived.p384 == pub.p384);
     CHECK(derived.mlkem == pub.mlkem);
 
-    // Decapsulation must give the published shared secret: this exercises P-521,
+    // Decapsulation must give the published shared secret: this exercises P-384,
     // ML-KEM-1024 and the combiner (input order, encodings and label) together.
     CHECK(to_hex(HybridDecaps(secret, pub, E, C).span()) == tv::kCompositeShared);
 
     // And the same through the card-shaped path: two raw secrets, combined here.
-    const auto ss_ec = P521Shared(secret.p521.span(), E);
+    const auto ss_ec = P384Shared(secret.p384.span(), E);
     const auto ss_pq = MlKemDecaps(secret.mlkem_seed.span(), C);
-    CHECK(to_hex(HybridCombine(ss_pq.span(), ss_ec.span(), E, pub.p521).span()) == tv::kCompositeShared);
+    CHECK(to_hex(HybridCombine(ss_pq.span(), ss_ec.span(), E, pub.p384).span()) == tv::kCompositeShared);
 }
 
 static void test_hybrid_card_wrap()
@@ -483,11 +483,11 @@ static void test_hybrid_card_wrap()
     const auto card_a = HybridGenerate(); // software stand-ins for two opening cards
     const auto card_b = HybridGenerate();
 
-    // What the writer does at tape start: wrap the tape's 130-byte secret to each card.
+    // What the writer does at tape start: wrap the tape's 112-byte secret to each card.
     const auto tape = HybridGenerate();
     std::array<std::byte, kHybridSecretSize> t_sec;
-    std::copy_n(tape.secret.p521.data(), kP521SecretSize, t_sec.begin());
-    std::copy_n(tape.secret.mlkem_seed.data(), kMlKemSeedSize, t_sec.begin() + kP521SecretSize);
+    std::copy_n(tape.secret.p384.data(), kP384SecretSize, t_sec.begin());
+    std::copy_n(tape.secret.mlkem_seed.data(), kMlKemSeedSize, t_sec.begin() + kP384SecretSize);
     const std::array<std::byte, 12> nonce{}; // each wrap key is used exactly once
 
     const auto wrap_for = [&](const HybridPublicKey &pub) {
@@ -502,7 +502,7 @@ static void test_hybrid_card_wrap()
     CHECK(w_a != w_b);
 
     // What a card does at restore.
-    const auto unwrap = [&](const HybridKeyPair &card, std::span<const std::byte, kP521PublicSize> E,
+    const auto unwrap = [&](const HybridKeyPair &card, std::span<const std::byte, kP384PublicSize> E,
                             std::span<const std::byte, kMlKemCiphertextSize> C, const std::vector<std::byte> &w,
                             std::span<std::byte> out) {
         const auto ss = HybridDecaps(card.secret, card.pub, E, C);
@@ -516,10 +516,10 @@ static void test_hybrid_card_wrap()
 
     // The unwrapped secret really is the tape's key: it reproduces the tape's public key.
     HybridSecretKey restored;
-    std::copy_n(got.begin(), kP521SecretSize, restored.p521.data());
-    std::copy_n(got.begin() + kP521SecretSize, kMlKemSeedSize, restored.mlkem_seed.data());
+    std::copy_n(got.begin(), kP384SecretSize, restored.p384.data());
+    std::copy_n(got.begin() + kP384SecretSize, kMlKemSeedSize, restored.mlkem_seed.data());
     const auto restored_pub = HybridPublic(restored);
-    CHECK(restored_pub.p521 == tape.pub.p521 && restored_pub.mlkem == tape.pub.mlkem);
+    CHECK(restored_pub.p384 == tape.pub.p384 && restored_pub.mlkem == tape.pub.mlkem);
 
     // A card cannot open the other card's wrap.
     CHECK(!unwrap(card_a, enc_b.E, enc_b.C, w_b, got));
@@ -571,7 +571,7 @@ int main()
     test_derive_key();
     test_gcm_vectors();
     test_gcm_tamper();
-    test_p521();
+    test_p384();
     test_mlkem();
     test_mlkem_known_answer();
     test_hybrid_session();

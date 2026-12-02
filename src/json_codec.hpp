@@ -301,7 +301,7 @@ namespace tapir::security
                 {"volume_uuid", UuidToString(g.uuid)},
                 {"issuer", {{"scheme", static_cast<unsigned>(g.issuer.scheme)}, {"key", ToBase64(g.issuer.key)}}},
                 {"key_list_sha256", ToHex(g.key_list_hash)},
-                {"tape_pub", {{"mlkem1024", ToBase64(g.keys.tape_pub.mlkem)}, {"p521", ToBase64(g.keys.tape_pub.p521)}}},
+                {"tape_pub", {{"mlkem1024", ToBase64(g.keys.tape_pub.mlkem)}, {"p384", ToBase64(g.keys.tape_pub.p384)}}},
                 {"wraps", std::move(wraps)},
                 {"signature", SignatureJson(g.signature)},
             };
@@ -324,7 +324,7 @@ namespace tapir::security
             f.Hex("key_list_sha256", g.key_list_hash);
             const Fields tape_pub = f.Object("tape_pub");
             tape_pub.Base64("mlkem1024", g.keys.tape_pub.mlkem);
-            tape_pub.Base64("p521", g.keys.tape_pub.p521);
+            tape_pub.Base64("p384", g.keys.tape_pub.p384);
 
             const json *wraps = f.Find("wraps");
             if (!wraps || !wraps->is_array() || wraps->empty() || wraps->size() > kMaxWraps)

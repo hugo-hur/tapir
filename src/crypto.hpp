@@ -35,9 +35,9 @@ namespace tapir::security
     inline constexpr std::size_t kKeySize = 32;          // AES-256 and every derived key
     inline constexpr std::size_t kGcmNonceSize = 12;
     inline constexpr std::size_t kGcmTagSize = 16;
-    inline constexpr std::size_t kP521SecretSize = 66;   // scalar, big-endian
-    inline constexpr std::size_t kP521PublicSize = 133;  // uncompressed point 04 ‖ X ‖ Y
-    inline constexpr std::size_t kP521SharedSize = 66;   // X coordinate
+    inline constexpr std::size_t kP384SecretSize = 48;   // scalar, big-endian
+    inline constexpr std::size_t kP384PublicSize = 97;   // uncompressed point 04 ‖ X ‖ Y
+    inline constexpr std::size_t kP384SharedSize = 48;   // X coordinate
     inline constexpr std::size_t kMlKemSeedSize = 64;    // d ‖ z (FIPS 203)
     inline constexpr std::size_t kMlKemPublicSize = 1568;
     inline constexpr std::size_t kMlKemCiphertextSize = 1568;
@@ -145,17 +145,17 @@ namespace tapir::security
 
     // ── key-exchange building blocks ─────────────────────────────────────────────
 
-    struct P521KeyPair
+    struct P384KeyPair
     {
-        SecureBytes<kP521SecretSize> secret;
-        std::array<std::byte, kP521PublicSize> pub;
+        SecureBytes<kP384SecretSize> secret;
+        std::array<std::byte, kP384PublicSize> pub;
     };
-    P521KeyPair P521Generate();
+    P384KeyPair P384Generate();
     // The public point that belongs to a secret scalar.
-    std::array<std::byte, kP521PublicSize> P521Public(std::span<const std::byte, kP521SecretSize> secret);
+    std::array<std::byte, kP384PublicSize> P384Public(std::span<const std::byte, kP384SecretSize> secret);
     // Throws if `peer_pub` is not a valid point on the curve.
-    SecureBytes<kP521SharedSize> P521Shared(std::span<const std::byte, kP521SecretSize> secret,
-                                            std::span<const std::byte, kP521PublicSize> peer_pub);
+    SecureBytes<kP384SharedSize> P384Shared(std::span<const std::byte, kP384SecretSize> secret,
+                                            std::span<const std::byte, kP384PublicSize> peer_pub);
 
     struct MlKemKeyPair
     {
@@ -174,17 +174,17 @@ namespace tapir::security
     SecureBytes<kMlKemSharedSize> MlKemDecaps(std::span<const std::byte, kMlKemSeedSize> seed,
                                               std::span<const std::byte, kMlKemCiphertextSize> ciphertext);
 
-    // ── hybrid key exchange: P-521 + ML-KEM-1024 ─────────────────────────────────
+    // ── hybrid key exchange: P-384 + ML-KEM-1024 ─────────────────────────────────
     //
     // One construction for every public-key step in tapir, taken from the IETF
     // composite ML-KEM specification (draft-ietf-lamps-pq-composite-kem-23, approved
-    // and in the RFC Editor queue), algorithm id-MLKEM1024-ECDH-P521-SHA3-256.
-    // The sender runs a P-521 key agreement with a fresh key pair and an
+    // and in the RFC Editor queue), algorithm id-MLKEM1024-ECDH-P384-SHA3-256.
+    // The sender runs a P-384 key agreement with a fresh key pair and an
     // ML-KEM-1024 encapsulation; the two shared secrets are combined as
-    //     ss = SHA3-256(mlkemSS ‖ tradSS ‖ tradCT ‖ tradPK ‖ "MLKEM1024-P521")
-    // with tradSS the P-521 shared secret (66 bytes), tradCT the sender's one-time
-    // P-521 public key and tradPK the recipient's P-521 public key (both
-    // uncompressed points, 133 bytes). The result holds as long as either half does.
+    //     ss = SHA3-256(mlkemSS ‖ tradSS ‖ tradCT ‖ tradPK ‖ "MLKEM1024-P384")
+    // with tradSS the P-384 shared secret (48 bytes), tradCT the sender's one-time
+    // P-384 public key and tradPK the recipient's P-384 public key (both
+    // uncompressed points, 97 bytes). The result holds as long as either half does.
     // The caller takes working keys from `ss` with DeriveKey().
     //
     // It is used twice with the same code: a write session encapsulates to its
@@ -192,20 +192,20 @@ namespace tapir::security
     // opening card's public key.
     //
     // The combiner deliberately runs OUTSIDE a card. A card only answers two generic
-    // questions after its PIN — a P-521 agreement and an ML-KEM decapsulation — and
+    // questions after its PIN — a P-384 agreement and an ML-KEM decapsulation — and
     // HybridCombine() is then called here on the two answers. Nothing about tapir's
     // format lives in a card, so it can change without replacing issued cards.
     // HybridSecretKey with HybridDecaps() is the software stand-in for a card.
-    inline constexpr std::size_t kHybridSecretSize = kP521SecretSize + kMlKemSeedSize; // 130, as wrapped
+    inline constexpr std::size_t kHybridSecretSize = kP384SecretSize + kMlKemSeedSize; // 112, as wrapped
 
     struct HybridPublicKey
     {
-        std::array<std::byte, kP521PublicSize> p521;
+        std::array<std::byte, kP384PublicSize> p384;
         std::array<std::byte, kMlKemPublicSize> mlkem;
     };
     struct HybridSecretKey
     {
-        SecureBytes<kP521SecretSize> p521;
+        SecureBytes<kP384SecretSize> p384;
         SecureBytes<kMlKemSeedSize> mlkem_seed;
     };
     struct HybridKeyPair
@@ -215,7 +215,7 @@ namespace tapir::security
     };
     struct HybridEncapsulation
     {
-        std::array<std::byte, kP521PublicSize> E;      // tradCT: the sender's one-time P-521 public key
+        std::array<std::byte, kP384PublicSize> E;      // tradCT: the sender's one-time P-384 public key
         std::array<std::byte, kMlKemCiphertextSize> C; // mlkemCT: the ML-KEM ciphertext
         SecureBytes<kKeySize> shared;                  // ss: the combined shared secret
     };
@@ -225,14 +225,14 @@ namespace tapir::security
 
     // The combiner alone: what the PC runs on the two secrets a card hands back.
     SecureBytes<kKeySize> HybridCombine(std::span<const std::byte, kMlKemSharedSize> ss_mlkem,
-                                        std::span<const std::byte, kP521SharedSize> ss_p521,
-                                        std::span<const std::byte, kP521PublicSize> E,
-                                        std::span<const std::byte, kP521PublicSize> recipient_p521_pub);
+                                        std::span<const std::byte, kP384SharedSize> ss_p384,
+                                        std::span<const std::byte, kP384PublicSize> E,
+                                        std::span<const std::byte, kP384PublicSize> recipient_p384_pub);
 
     HybridEncapsulation HybridEncaps(const HybridPublicKey &recipient);
-    // `pub` must be the recipient's own public key: its P-521 half is part of the combiner input.
+    // `pub` must be the recipient's own public key: its P-384 half is part of the combiner input.
     SecureBytes<kKeySize> HybridDecaps(const HybridSecretKey &secret, const HybridPublicKey &pub,
-                                       std::span<const std::byte, kP521PublicSize> E,
+                                       std::span<const std::byte, kP384PublicSize> E,
                                        std::span<const std::byte, kMlKemCiphertextSize> C);
 
     // ── SLH-DSA-SHA2-256s signatures (the per-session signing key) ───────────────

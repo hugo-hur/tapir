@@ -393,7 +393,7 @@ static void test_tape()
         CHECK(read1->genesis.key_list_hash == genesis.key_list_hash);
         CHECK(read1->genesis.keys.wraps == genesis.keys.wraps);
         CHECK(read1->genesis.keys.tape_pub.mlkem == genesis.keys.tape_pub.mlkem);
-        CHECK(read1->genesis.keys.tape_pub.p521 == genesis.keys.tape_pub.p521);
+        CHECK(read1->genesis.keys.tape_pub.p384 == genesis.keys.tape_pub.p384);
         CHECK(read1->genesis.signature == genesis.signature);
         CHECK(read1->session.generation == 1 && read1->session.prev == s1.record.prev);
         CHECK(read1->session.signer_pub == s1.record.signer_pub);

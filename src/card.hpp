@@ -65,7 +65,7 @@ namespace tapir::security
         UnknownTape,        // issuer card: it never started a tape with this UUID
         TapeFinished,       // issuer card: the tape was closed with Finish
         UnwrapLimitReached, // opening card: its lifetime number of unwraps is used up
-        InvalidArgument,    // e.g. a P-521 point that is not on the curve
+        InvalidArgument,    // e.g. a P-384 point that is not on the curve
     };
 
     class CardError : public std::runtime_error
@@ -118,7 +118,7 @@ namespace tapir::security
     // ── what the issuer card signs ───────────────────────────────────────────────
     // The exact bytes, shared by cards and verifiers (rules in byte_writer.hpp).
 
-    // SHA-256 of a hybrid public key (ML-KEM part, then P-521 part): the short name
+    // SHA-256 of a hybrid public key (ML-KEM part, then P-384 part): the short name
     // of an opening card or of a tape's key.
     Hash HybridPublicHash(const HybridPublicKey &key);
 
@@ -222,9 +222,9 @@ namespace tapir::security
         // ·· after Login ··
         virtual void Login(std::string_view pin) = 0;
         virtual void Logout() = 0;
-        // P-521 key agreement with the given point; the X coordinate. The card
+        // P-384 key agreement with the given point; the X coordinate. The card
         // must refuse a point that is not on the curve (InvalidArgument).
-        virtual SecureBytes<kP521SharedSize> P521Agree(std::span<const std::byte, kP521PublicSize> point) = 0;
+        virtual SecureBytes<kP384SharedSize> P384Agree(std::span<const std::byte, kP384PublicSize> point) = 0;
         // ML-KEM-1024 decapsulation. Never reports a bad ciphertext (FIPS 203).
         virtual SecureBytes<kMlKemSharedSize>
         MlKemDecaps(std::span<const std::byte, kMlKemCiphertextSize> ciphertext) = 0;
@@ -311,7 +311,7 @@ namespace tapir::security
         std::uint32_t UnwrapsRemaining() override;
         void Login(std::string_view pin) override;
         void Logout() override;
-        SecureBytes<kP521SharedSize> P521Agree(std::span<const std::byte, kP521PublicSize> point) override;
+        SecureBytes<kP384SharedSize> P384Agree(std::span<const std::byte, kP384PublicSize> point) override;
         SecureBytes<kMlKemSharedSize> MlKemDecaps(std::span<const std::byte, kMlKemCiphertextSize> ciphertext) override;
 
     private:

@@ -81,9 +81,9 @@ namespace tapir::security
 
         inline constexpr char kMlKemName[] = "ML-KEM-1024";
         inline constexpr char kSlhDsaName[] = "SLH-DSA-SHA2-256s";
-        inline constexpr char kP521Group[] = "P-521";
-        // The Label of id-MLKEM1024-ECDH-P521-SHA3-256 in draft-ietf-lamps-pq-composite-kem-23.
-        inline constexpr std::string_view kCompositeLabel = "MLKEM1024-P521";
+        inline constexpr char kP384Group[] = "P-384";
+        // The Label of id-MLKEM1024-ECDH-P384-SHA3-256 in draft-ietf-lamps-pq-composite-kem-23.
+        inline constexpr std::string_view kCompositeLabel = "MLKEM1024-P384";
 
         // Throw with OpenSSL's own explanation attached, and leave its error queue empty.
         [[noreturn]] void Fail(const char *what)
@@ -136,27 +136,27 @@ namespace tapir::security
             return OSSL_PARAM_construct_octet_string(name, const_cast<std::byte *>(bytes.data()), bytes.size());
         }
 
-        PkeyPtr P521Secret(std::span<const std::byte, kP521SecretSize> secret)
+        PkeyPtr P384Secret(std::span<const std::byte, kP384SecretSize> secret)
         {
             BnPtr d(BN_secure_new());
             Require(d != nullptr && BN_bin2bn(U8(secret.data()), static_cast<int>(secret.size()), d.get()) != nullptr,
-                    "P-521 secret key import failed");
+                    "P-384 secret key import failed");
             ParamBldPtr bld(OSSL_PARAM_BLD_new());
             Require(bld != nullptr &&
-                        OSSL_PARAM_BLD_push_utf8_string(bld.get(), OSSL_PKEY_PARAM_GROUP_NAME, kP521Group, 0) == 1 &&
+                        OSSL_PARAM_BLD_push_utf8_string(bld.get(), OSSL_PKEY_PARAM_GROUP_NAME, kP384Group, 0) == 1 &&
                         OSSL_PARAM_BLD_push_BN(bld.get(), OSSL_PKEY_PARAM_PRIV_KEY, d.get()) == 1,
-                    "P-521 secret key import failed");
+                    "P-384 secret key import failed");
             ParamPtr params(OSSL_PARAM_BLD_to_param(bld.get()));
-            Require(params != nullptr, "P-521 secret key import failed");
-            return FromParams("EC", EVP_PKEY_KEYPAIR, params.get(), "P-521 secret key import failed");
+            Require(params != nullptr, "P-384 secret key import failed");
+            return FromParams("EC", EVP_PKEY_KEYPAIR, params.get(), "P-384 secret key import failed");
         }
 
-        PkeyPtr P521Peer(std::span<const std::byte, kP521PublicSize> pub)
+        PkeyPtr P384Peer(std::span<const std::byte, kP384PublicSize> pub)
         {
-            char group[] = "P-521";
+            char group[] = "P-384";
             OSSL_PARAM params[] = {OSSL_PARAM_construct_utf8_string(OSSL_PKEY_PARAM_GROUP_NAME, group, 0),
                                    OctetParam(OSSL_PKEY_PARAM_PUB_KEY, pub), OSSL_PARAM_construct_end()};
-            return FromParams("EC", EVP_PKEY_PUBLIC_KEY, params, "P-521 public key is not a valid point");
+            return FromParams("EC", EVP_PKEY_PUBLIC_KEY, params, "P-384 public key is not a valid point");
         }
 
         PkeyPtr MlKemSecret(std::span<const std::byte, kMlKemSeedSize> seed)
@@ -362,31 +362,31 @@ namespace tapir::security
         return true;
     }
 
-    // ── P-521 ────────────────────────────────────────────────────────────────────
+    // ── P-384 ────────────────────────────────────────────────────────────────────
 
-    P521KeyPair P521Generate()
+    P384KeyPair P384Generate()
     {
-        PkeyPtr key(EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", kP521Group));
-        Require(key != nullptr, "P-521 key generation failed");
+        PkeyPtr key(EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", kP384Group));
+        Require(key != nullptr, "P-384 key generation failed");
 
         BIGNUM *raw = nullptr;
         Require(EVP_PKEY_get_bn_param(key.get(), OSSL_PKEY_PARAM_PRIV_KEY, &raw) == 1 && raw != nullptr,
-                "P-521 secret key export failed");
+                "P-384 secret key export failed");
         const BnPtr d(raw);
 
-        P521KeyPair kp;
+        P384KeyPair kp;
         Require(BN_bn2binpad(d.get(), U8(kp.secret.data()), static_cast<int>(kp.secret.size())) ==
                     static_cast<int>(kp.secret.size()),
-                "P-521 secret key export failed");
+                "P-384 secret key export failed");
         // For EC keys this parameter is the encoded point; the default encoding is uncompressed.
-        ExportOctets(key.get(), OSSL_PKEY_PARAM_PUB_KEY, kp.pub, "P-521 public key export failed");
+        ExportOctets(key.get(), OSSL_PKEY_PARAM_PUB_KEY, kp.pub, "P-384 public key export failed");
         return kp;
     }
 
-    std::array<std::byte, kP521PublicSize> P521Public(std::span<const std::byte, kP521SecretSize> secret)
+    std::array<std::byte, kP384PublicSize> P384Public(std::span<const std::byte, kP384SecretSize> secret)
     {
-        const char *what = "P-521 public key computation failed";
-        const EcGroupPtr group(EC_GROUP_new_by_curve_name(NID_secp521r1));
+        const char *what = "P-384 public key computation failed";
+        const EcGroupPtr group(EC_GROUP_new_by_curve_name(NID_secp384r1));
         const BnCtxPtr bn_ctx(BN_CTX_secure_new());
         const BnPtr d(BN_secure_new());
         Require(group != nullptr && bn_ctx != nullptr && d != nullptr, what);
@@ -396,25 +396,25 @@ namespace tapir::security
         // A valid secret is in [1, order - 1]; anything else has no public point.
         const BIGNUM *order = EC_GROUP_get0_order(group.get());
         Require(order != nullptr && !BN_is_zero(d.get()) && BN_cmp(d.get(), order) < 0,
-                "P-521 secret key is out of range");
+                "P-384 secret key is out of range");
 
         const EcPointPtr point(EC_POINT_new(group.get()));
         Require(point != nullptr && EC_POINT_mul(group.get(), point.get(), d.get(), nullptr, nullptr, bn_ctx.get()) == 1,
                 what);
-        std::array<std::byte, kP521PublicSize> pub;
+        std::array<std::byte, kP384PublicSize> pub;
         Require(EC_POINT_point2oct(group.get(), point.get(), POINT_CONVERSION_UNCOMPRESSED, U8(pub.data()), pub.size(),
                                    bn_ctx.get()) == pub.size(),
                 what);
         return pub;
     }
 
-    SecureBytes<kP521SharedSize> P521Shared(std::span<const std::byte, kP521SecretSize> secret,
-                                            std::span<const std::byte, kP521PublicSize> peer_pub)
+    SecureBytes<kP384SharedSize> P384Shared(std::span<const std::byte, kP384SecretSize> secret,
+                                            std::span<const std::byte, kP384PublicSize> peer_pub)
     {
-        const PkeyPtr mine = P521Secret(secret);
-        const PkeyPtr peer = P521Peer(peer_pub);
-        SecureBytes<kP521SharedSize> shared;
-        Derive(mine.get(), peer.get(), shared.span(), "P-521 key agreement failed");
+        const PkeyPtr mine = P384Secret(secret);
+        const PkeyPtr peer = P384Peer(peer_pub);
+        SecureBytes<kP384SharedSize> shared;
+        Derive(mine.get(), peer.get(), shared.span(), "P-384 key agreement failed");
         return shared;
     }
 
@@ -468,37 +468,37 @@ namespace tapir::security
         return shared;
     }
 
-    // ── hybrid: P-521 + ML-KEM-1024 (IETF composite ML-KEM) ──────────────────────
+    // ── hybrid: P-384 + ML-KEM-1024 (IETF composite ML-KEM) ──────────────────────
 
     HybridPublicKey HybridPublic(const HybridSecretKey &secret)
     {
-        return HybridPublicKey{P521Public(secret.p521.span()), MlKemPublic(secret.mlkem_seed.span())};
+        return HybridPublicKey{P384Public(secret.p384.span()), MlKemPublic(secret.mlkem_seed.span())};
     }
 
     HybridKeyPair HybridGenerate()
     {
-        P521KeyPair ec = P521Generate();
+        P384KeyPair ec = P384Generate();
         MlKemKeyPair kem = MlKemGenerate();
         return HybridKeyPair{HybridSecretKey{std::move(ec.secret), std::move(kem.seed)},
                              HybridPublicKey{ec.pub, kem.pub}};
     }
 
     SecureBytes<kKeySize> HybridCombine(std::span<const std::byte, kMlKemSharedSize> ss_mlkem,
-                                        std::span<const std::byte, kP521SharedSize> ss_p521,
-                                        std::span<const std::byte, kP521PublicSize> E,
-                                        std::span<const std::byte, kP521PublicSize> recipient_p521_pub)
+                                        std::span<const std::byte, kP384SharedSize> ss_p384,
+                                        std::span<const std::byte, kP384PublicSize> E,
+                                        std::span<const std::byte, kP384PublicSize> recipient_p384_pub)
     {
         // ss = SHA3-256(mlkemSS ‖ tradSS ‖ tradCT ‖ tradPK ‖ Label). The input holds both
         // shared secrets, so it is assembled in secure memory and wiped when freed.
         const auto label = AsBytes(kCompositeLabel);
-        const std::size_t len = ss_mlkem.size() + ss_p521.size() + E.size() + recipient_p521_pub.size() + label.size();
+        const std::size_t len = ss_mlkem.size() + ss_p384.size() + E.size() + recipient_p384_pub.size() + label.size();
         std::byte *const input = detail::SecureAlloc(len);
         std::byte *at = input;
         const auto append = [&at](std::span<const std::byte> part) { at = std::copy(part.begin(), part.end(), at); };
         append(ss_mlkem);
-        append(ss_p521);
+        append(ss_p384);
         append(E);
-        append(recipient_p521_pub);
+        append(recipient_p384_pub);
         append(label);
 
         SecureBytes<kKeySize> ss;
@@ -512,21 +512,21 @@ namespace tapir::security
 
     HybridEncapsulation HybridEncaps(const HybridPublicKey &recipient)
     {
-        const P521KeyPair eph = P521Generate();
-        const auto ss_ec = P521Shared(eph.secret.span(), recipient.p521);
+        const P384KeyPair eph = P384Generate();
+        const auto ss_ec = P384Shared(eph.secret.span(), recipient.p384);
         MlKemEncapsulation kem = MlKemEncaps(recipient.mlkem);
 
         return HybridEncapsulation{eph.pub, kem.ciphertext,
-                                   HybridCombine(kem.shared.span(), ss_ec.span(), eph.pub, recipient.p521)};
+                                   HybridCombine(kem.shared.span(), ss_ec.span(), eph.pub, recipient.p384)};
     }
 
     SecureBytes<kKeySize> HybridDecaps(const HybridSecretKey &secret, const HybridPublicKey &pub,
-                                       std::span<const std::byte, kP521PublicSize> E,
+                                       std::span<const std::byte, kP384PublicSize> E,
                                        std::span<const std::byte, kMlKemCiphertextSize> C)
     {
-        const auto ss_ec = P521Shared(secret.p521.span(), E);
+        const auto ss_ec = P384Shared(secret.p384.span(), E);
         const auto ss_pq = MlKemDecaps(secret.mlkem_seed.span(), C);
-        return HybridCombine(ss_pq.span(), ss_ec.span(), E, pub.p521);
+        return HybridCombine(ss_pq.span(), ss_ec.span(), E, pub.p384);
     }
 
     // ── SLH-DSA-SHA2-256s ────────────────────────────────────────────────────────
