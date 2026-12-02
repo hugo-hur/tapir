@@ -41,6 +41,11 @@ namespace tapir::security
             buf_.insert(buf_.end(), data.begin(), data.end());
             return *this;
         }
+        ByteWriter &U8(std::uint8_t v)
+        {
+            buf_.push_back(static_cast<std::byte>(v));
+            return *this;
+        }
         ByteWriter &U32(std::uint32_t v)
         {
             for (int shift = 24; shift >= 0; shift -= 8)

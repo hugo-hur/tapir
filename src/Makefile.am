@@ -10,7 +10,7 @@ libtapir_a_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(JSON_CFLAGS) $(CRYPTO_CFLAGS)
 # see configure --enable-encryption.
 if TAPIR_ENCRYPTION
 libtapir_a_SOURCES += crypto.cpp crypto.hpp card.cpp card.hpp tape_keys.cpp tape_keys.hpp \
-                      byte_writer.hpp
+                      tape_format.cpp tape_format.hpp byte_writer.hpp
 endif
 
 bin_PROGRAMS = tapir tfsck mktapir
@@ -66,6 +66,14 @@ TESTS          += test_card
 test_card_SOURCES  = test_card.cpp
 test_card_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(CRYPTO_CFLAGS)
 test_card_LDADD    = libtapir.a $(CRYPTO_LIBS)
+
+# The encrypted data-file format: frames, hash tree, header blocks, statements
+# and the chain of a tape, on a small tape built in memory.
+check_PROGRAMS += test_tape_format
+TESTS          += test_tape_format
+test_tape_format_SOURCES  = test_tape_format.cpp
+test_tape_format_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(CRYPTO_CFLAGS)
+test_tape_format_LDADD    = libtapir.a $(CRYPTO_LIBS)
 endif
 
 test_security_SOURCES  = test_security.cpp

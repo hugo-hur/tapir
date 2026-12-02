@@ -20,6 +20,7 @@
 
 #include <array>
 #include <cstddef>
+#include <initializer_list>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -112,6 +113,10 @@ namespace tapir::security
     void RandomBytes(std::span<std::byte> out);
 
     std::array<std::byte, kHashSize> Sha256Of(std::span<const std::byte> data);
+
+    // SHA-256 over several pieces in order, as if they were one buffer. For
+    // hashing a small prefix together with a large block without copying it.
+    std::array<std::byte, kHashSize> Sha256OfParts(std::initializer_list<std::span<const std::byte>> parts);
 
     // HMAC-SHA-256(key, msg) into `out`. Keys of any length are allowed.
     void HmacSha256(std::span<const std::byte> key, std::span<const std::byte> msg,

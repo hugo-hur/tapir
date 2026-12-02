@@ -4,6 +4,7 @@
 #include "card.hpp"
 
 #include "byte_writer.hpp"
+#include "security.hpp"
 
 #include <algorithm>
 #include <utility>
@@ -24,15 +25,8 @@ namespace tapir::security
             return w.Take();
         }
 
-        // A random (version 4) UUID.
-        TapeUuid RandomUuid()
-        {
-            TapeUuid u;
-            RandomBytes(u);
-            u[6] = (u[6] & std::byte{0x0f}) | std::byte{0x40};
-            u[8] = (u[8] & std::byte{0x3f}) | std::byte{0x80};
-            return u;
-        }
+        // A random (version 4) UUID, made the same way as an unencrypted tape's volume_uuid.
+        TapeUuid RandomUuid() { return TapeUuid(UuidV4()); }
     } // namespace
 
     // ── public keys, fingerprints, signed messages ───────────────────────────────

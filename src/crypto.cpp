@@ -245,6 +245,19 @@ namespace tapir::security
         return out;
     }
 
+    std::array<std::byte, kHashSize> Sha256OfParts(std::initializer_list<std::span<const std::byte>> parts)
+    {
+        MdCtxPtr md(EVP_MD_CTX_new());
+        Require(md && EVP_DigestInit_ex(md.get(), EVP_sha256(), nullptr) == 1, "SHA-256 init failed");
+        for (const std::span<const std::byte> part : parts)
+            if (!part.empty())
+                Require(EVP_DigestUpdate(md.get(), part.data(), part.size()) == 1, "SHA-256 update failed");
+        std::array<std::byte, kHashSize> out;
+        unsigned int len = 0;
+        Require(EVP_DigestFinal_ex(md.get(), U8(out.data()), &len) == 1 && len == out.size(), "SHA-256 failed");
+        return out;
+    }
+
     void HmacSha256(std::span<const std::byte> key, std::span<const std::byte> msg,
                     std::span<std::byte, kHashSize> out)
     {
