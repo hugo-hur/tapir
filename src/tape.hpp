@@ -197,6 +197,20 @@ namespace tapir
                     const std::function<std::string(int data_tape_file)> &make_manifest,
                     int &out_data_tape_file);
 
+        // Like append(), for a data tape file whose blocks the caller writes itself
+        // instead of letting libarchive write a tar straight to the drive — an
+        // encrypted data file. `write_data(fd, data_tape_file)` gets the drive's
+        // write descriptor, positioned at end of data; every write() it makes must be
+        // exactly one tape block. When it returns, the descriptor is closed, which
+        // writes the filemark. Then `make_manifest(data_tape_file)` supplies the
+        // manifest, written as the next tape file. Pass a null `write_data` to write
+        // only a manifest; it then lands at `data_tape_file` itself.
+        // If `write_data` returns false nothing more is written: the tape is left with
+        // an unfinished data file and no manifest for it.
+        bool append_blocks(const std::function<bool(int fd, int data_tape_file)> &write_data,
+                           const std::function<std::string(int data_tape_file)> &make_manifest,
+                           int &out_data_tape_file);
+
         // Primitives used by the background writer thread (tapir). The writer
         // accumulates files into one open tape file between syncs; on sync it
         // closes the tape file and appends a manifest as the next tape file.

@@ -280,6 +280,10 @@ namespace tapir::security
             void Reset() noexcept { verified_ = false; }
             std::uint8_t tries_left() const noexcept { return tries_left_; }
 
+            // For keeping a software card in a file (soft_card_file.hpp).
+            const Hash &pin_hash() const noexcept { return pin_hash_; }
+            static CardPin Restore(const Hash &pin_hash, std::uint8_t tries_left);
+
         private:
             Hash pin_hash_;
             std::uint8_t tries_left_ = kCardPinTries;
@@ -307,6 +311,11 @@ namespace tapir::security
         void Logout() override;
         IssuerPublicKey GenerateKeys() override;
         void LoadKeyList(std::span<const OpeningKey> key_list) override;
+
+        // The card's whole state as JSON text, secrets included, and back. Only
+        // for keeping a software card in a file between runs (soft_card_file.hpp).
+        std::string ExportState() const;
+        static SoftIssuerCard ImportState(std::string_view state); // throws std::runtime_error if malformed
 
     private:
         struct Keys
@@ -348,6 +357,10 @@ namespace tapir::security
         void Logout() override;
         SecureBytes<kP384SharedSize> P384Agree(std::span<const std::byte, kP384PublicSize> point) override;
         SecureBytes<kMlKemSharedSize> MlKemDecaps(std::span<const std::byte, kMlKemCiphertextSize> ciphertext) override;
+
+        // As for SoftIssuerCard: the whole state, secrets included, as JSON text.
+        std::string ExportState() const;
+        static SoftOpeningCard ImportState(std::string_view state);
 
     private:
         detail::CardPin pin_;

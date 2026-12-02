@@ -168,6 +168,14 @@ namespace tapir::security
                         "card: wrong PIN, " + std::to_string(tries_left_) + " tries left");
     }
 
+    detail::CardPin detail::CardPin::Restore(const Hash &pin_hash, std::uint8_t tries_left)
+    {
+        CardPin pin("restored"); // any non-empty PIN; its hash is replaced below
+        pin.pin_hash_ = pin_hash;
+        pin.tries_left_ = std::min(tries_left, kCardPinTries);
+        return pin;
+    }
+
     void detail::CardPin::Require() const
     {
         if (!verified_)

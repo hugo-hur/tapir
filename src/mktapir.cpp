@@ -25,6 +25,9 @@
 #include "tape.hpp"
 #include "tar_io.hpp"
 #include "raii.hpp"
+#ifdef TAPIR_ENCRYPTION
+#include "mktapir_encrypted.hpp"
+#endif
 
 #include <archive.h>
 
@@ -233,14 +236,61 @@ static int do_import(const std::string &dev, const std::vector<int> &files, int 
 static int append_data(Tape &tape, Index &idx, const std::string &tarpath,
                        const std::string &filelist, int bf, int mbf, bool verbose,
                        bool from_start);
+static bool load_path_list(const std::string &filelist, std::vector<std::string> &paths,
+                           std::string &source_desc);
+
+// What the encryption options of a command line ask for.
+struct CryptOpts
+{
+    bool encrypt = false; // create: start an encrypted tape
+    bool replace = false; // append: a file with an existing name replaces it
+    std::string card;     // the issuer card, as a card spec (soft:<path>)
+};
+
+// Recognise --encrypt, --replace and --card <spec>; for use in a parse_tape_opts callback.
+static bool parse_crypt_opt(const char *a, int &i, int argc, char **argv, CryptOpts &out)
+{
+    if (std::strcmp(a, "--encrypt") == 0) { out.encrypt = true; return true; }
+    if (std::strcmp(a, "--replace") == 0) { out.replace = true; return true; }
+    if (std::strcmp(a, "--card") == 0 && i + 1 < argc) { out.card = argv[++i]; return true; }
+    return false;
+}
+
+#ifdef TAPIR_ENCRYPTION
+// Turn the command line's data arguments into what an encrypted append takes.
+static bool make_append_source(const std::string &tarpath, const std::string &filelist, mk::AppendSource &source)
+{
+    if (!tarpath.empty())
+    {
+        source.tarpath = tarpath;
+        source.description = tarpath;
+        return true;
+    }
+    return load_path_list(filelist, source.paths, source.description);
+}
+#endif
 
 // init/create: write a fresh tapir index at the start of a blank (or force-overwritten)
 // tape. With no data input this writes an empty index (the classic behaviour). With a
 // <file.tar> or -T <filelist> it streams that data as tape file 0 in the same step,
 // then the manifest as tape file 1 — no separate append needed.
 static int do_init(const std::string &dev, const std::string &tarpath,
-                   const std::string &filelist, int bf, int mbf, bool verbose, bool force)
+                   const std::string &filelist, int bf, int mbf, bool verbose, bool force,
+                   const CryptOpts &crypt)
 {
+    if (crypt.encrypt != !crypt.card.empty() || crypt.replace)
+    {
+        std::fprintf(stderr, "mktapir: an encrypted tape is started with --encrypt and --card <card> together;\n"
+                             "         --replace applies to append only\n");
+        return 2;
+    }
+#ifndef TAPIR_ENCRYPTION
+    if (crypt.encrypt)
+    {
+        std::fprintf(stderr, "mktapir: this build has no encryption support (it needs OpenSSL 3.5 or newer)\n");
+        return 1;
+    }
+#endif
     Tape tape(dev, mbf);
     tape.set_verbose(verbose);
     const bool has_data = !tarpath.empty() || !filelist.empty();
@@ -273,6 +323,21 @@ static int do_init(const std::string &dev, const std::string &tarpath,
                      "         start of tape. Existing data will be inaccessible (on WORM tapes\n"
                      "         the drive will reject this write).\n",
                      count);
+
+#ifdef TAPIR_ENCRYPTION
+    if (crypt.encrypt)
+    {
+        // An encrypted tape starts with its tape-start manifest as tape file 0. Data
+        // given on the same command line is then added as the tape's first session.
+        mk::AppendSource source;
+        if (has_data && !make_append_source(tarpath, filelist, source))
+            return 1;
+        std::string manifest;
+        if (const int rc = mk::encrypted_start(tape, crypt.card, manifest); rc != 0 || !has_data)
+            return rc;
+        return mk::encrypted_append(tape, manifest, crypt.card, source, bf, verbose, /*replace=*/false);
+    }
+#endif
 
     Index idx;
     if (has_data) // one-step create: data at tape file 0, manifest at file 1
@@ -340,40 +405,9 @@ static int append_data(Tape &tape, Index &idx, const std::string &tarpath,
 
     if (!filelist.empty())
     {
-        // Read file paths from stdin or a named file, one per line.
         std::vector<std::string> paths;
-        auto read_paths = [&](std::istream &is)
-        {
-            std::string line;
-            while (std::getline(is, line))
-            {
-                if (!line.empty() && line.back() == '\r')
-                    line.pop_back();
-                if (!line.empty())
-                    paths.push_back(std::move(line));
-            }
-        };
-        if (filelist == "-")
-        {
-            read_paths(std::cin);
-            source_desc = "stdin file list";
-        }
-        else
-        {
-            std::ifstream fs(filelist);
-            if (!fs)
-            {
-                std::fprintf(stderr, "mktapir: cannot open file list %s\n", filelist.c_str());
-                return 1;
-            }
-            read_paths(fs);
-            source_desc = "file list " + filelist;
-        }
-        if (paths.empty())
-        {
-            std::fprintf(stderr, "mktapir: empty file list\n");
+        if (!load_path_list(filelist, paths, source_desc))
             return 1;
-        }
         auto writer = [&](struct archive *out)
         { return tar_create_from_paths_with_blocks(paths, out, bsize, on_member); };
         ok = from_start ? tape.create_from_start(bf, writer, make_manifest, dtf)
@@ -409,16 +443,82 @@ static int append_data(Tape &tape, Index &idx, const std::string &tarpath,
     return 0;
 }
 
+// Read file paths from stdin ("-") or a named file, one per line. False, with a
+// message, if the list cannot be read or is empty.
+static bool load_path_list(const std::string &filelist, std::vector<std::string> &paths,
+                           std::string &source_desc)
+{
+    auto read_paths = [&](std::istream &is)
+    {
+        std::string line;
+        while (std::getline(is, line))
+        {
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+            if (!line.empty())
+                paths.push_back(std::move(line));
+        }
+    };
+    if (filelist == "-")
+    {
+        read_paths(std::cin);
+        source_desc = "stdin file list";
+    }
+    else
+    {
+        std::ifstream fs(filelist);
+        if (!fs)
+        {
+            std::fprintf(stderr, "mktapir: cannot open file list %s\n", filelist.c_str());
+            return false;
+        }
+        read_paths(fs);
+        source_desc = "file list " + filelist;
+    }
+    if (paths.empty())
+    {
+        std::fprintf(stderr, "mktapir: empty file list\n");
+        return false;
+    }
+    return true;
+}
+
 // append: load the existing manifest (or start fresh) and append data at EOD.
 static int do_append(const std::string &dev, const std::string &tarpath,
-                     const std::string &filelist, int bf, int mbf, bool verbose)
+                     const std::string &filelist, int bf, int mbf, bool verbose,
+                     const CryptOpts &crypt)
 {
+    if (crypt.encrypt)
+    {
+        std::fprintf(stderr, "mktapir: --encrypt starts a tape; an existing tape is encrypted or not as it was started\n");
+        return 2;
+    }
     Tape tape(dev, mbf);
     tape.set_verbose(verbose); // narrate tape positioning/reads
     Index idx;
 
     std::string manifest;
-    if (tape.read_latest_manifest(manifest))
+    const bool have_manifest = tape.read_latest_manifest(manifest);
+#ifdef TAPIR_ENCRYPTION
+    if (have_manifest && mk::is_encrypted_manifest(manifest))
+    {
+        if (crypt.card.empty())
+        {
+            std::fprintf(stderr, "mktapir: this is an encrypted tape; adding to it needs its issuer card (--card <card>)\n");
+            return 1;
+        }
+        mk::AppendSource source;
+        if (!make_append_source(tarpath, filelist, source))
+            return 1;
+        return mk::encrypted_append(tape, manifest, crypt.card, source, bf, verbose, crypt.replace);
+    }
+#endif
+    if (!crypt.card.empty() || crypt.replace)
+    {
+        std::fprintf(stderr, "mktapir: --card and --replace apply to encrypted tapes only; this tape is not one\n");
+        return 1;
+    }
+    if (have_manifest)
     {
         try
         {
@@ -442,6 +542,27 @@ static int do_append(const std::string &dev, const std::string &tarpath,
         std::fprintf(stderr, "mktapir: no existing manifest; starting a new index\n");
     }
     return append_data(tape, idx, tarpath, filelist, bf, mbf, verbose, /*from_start=*/false);
+}
+
+// finish: close an encrypted tape for good. The issuer card signs the closing
+// statement and will not start another session on this tape afterwards.
+static int do_finish(const std::string &dev, int mbf, bool verbose, const CryptOpts &crypt)
+{
+#ifdef TAPIR_ENCRYPTION
+    Tape tape(dev, mbf);
+    tape.set_verbose(verbose);
+    std::string manifest;
+    if (!tape.read_latest_manifest(manifest) || !mk::is_encrypted_manifest(manifest))
+    {
+        std::fprintf(stderr, "mktapir: finish applies to encrypted tapes only; no encrypted manifest found\n");
+        return 1;
+    }
+    return mk::encrypted_finish(tape, manifest, crypt.card);
+#else
+    (void)dev; (void)mbf; (void)verbose; (void)crypt;
+    std::fprintf(stderr, "mktapir: this build has no encryption support (it needs OpenSSL 3.5 or newer)\n");
+    return 1;
+#endif
 }
 
 static void usage(const char *argv0)
@@ -469,8 +590,22 @@ static void usage(const char *argv0)
                  "                   and create a tar from those files.\n"
                  "      -T <filelist>: read disk paths from a file instead of stdin.\n"
                  "  -v / --verbose   log tape positioning and, per member, '<name> <size> <sha256>'\n"
-                 "                   as each member's SHA-256 finishes.\n",
-                 argv0, argv0, argv0);
+                 "                   as each member's SHA-256 finishes.\n"
+                 "\n"
+                 "encrypted tapes (the writer can add to them but cannot read them):\n"
+                 "  %s <tape-device> --encrypt --card <card> [<file.tar>] [-T <filelist>] [--force] ...\n"
+                 "      Start an encrypted tape for the opening cards in the issuer card's key\n"
+                 "      list. Data given here becomes the tape's first session.\n"
+                 "  %s append <tape-device> --card <card> [<file.tar>] [-T <filelist>] [--replace] ...\n"
+                 "      Add files as one session: one data file, one manifest, one signature of\n"
+                 "      the issuer card. A file whose name is already on the tape stops the run\n"
+                 "      before anything is written, unless --replace is given.\n"
+                 "  %s finish <tape-device> --card <card>\n"
+                 "      Close the tape for good; nothing can be added afterwards.\n"
+                 "  %s card ...\n"
+                 "      Make and inspect software cards (development only); see `%s card`.\n"
+                 "  <card> is a card spec such as soft:<path>.\n",
+                 argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0);
 }
 
 int main(int argc, char **argv)
@@ -485,6 +620,7 @@ int main(int argc, char **argv)
         opts.device = argv[1];
         std::string tarpath, filelist;
         bool force = false;
+        CryptOpts crypt;
 
         // Optional positional tarpath: present when the next arg is not a flag.
         int start = 2;
@@ -493,6 +629,7 @@ int main(int argc, char **argv)
 
         auto extra = [&](const char *a, int &i, int argc, char **argv) -> bool {
             if (std::strcmp(a, "--force") == 0) { force = true; return true; }
+            if (parse_crypt_opt(a, i, argc, argv, crypt)) return true;
             if ((std::strcmp(a, "-T") == 0 || std::strcmp(a, "--files-from") == 0) && i + 1 < argc)
             {
                 filelist = argv[++i];
@@ -512,7 +649,7 @@ int main(int argc, char **argv)
         }
         // Unlike `append`, a bare `mktapir <device>` with no data input writes an EMPTY
         // index (it does not read stdin) — so filelist is left empty here, not "-".
-        return do_init(opts.device, tarpath, filelist, opts.bf, opts.mbf, opts.verbose, force);
+        return do_init(opts.device, tarpath, filelist, opts.bf, opts.mbf, opts.verbose, force, crypt);
     }
 
     if (argc >= 3 && std::strcmp(argv[1], "import") == 0)
@@ -544,6 +681,7 @@ int main(int argc, char **argv)
         TapeOpts opts;
         opts.device = argv[2];
         std::string tarpath, filelist;
+        CryptOpts crypt;
 
         // Optional positional tarpath: present when the next arg is not a flag.
         int start = 3;
@@ -556,7 +694,7 @@ int main(int argc, char **argv)
                 filelist = argv[++i];
                 return true;
             }
-            return false;
+            return parse_crypt_opt(a, i, argc, argv, crypt);
         };
         if (!parse_tape_opts(argc, argv, start, opts, argv[0], extra))
         {
@@ -572,7 +710,38 @@ int main(int argc, char **argv)
         // No tar file and no -T <file>: default to reading paths from stdin.
         if (tarpath.empty() && filelist.empty())
             filelist = "-";
-        return do_append(opts.device, tarpath, filelist, opts.bf, opts.mbf, opts.verbose);
+        return do_append(opts.device, tarpath, filelist, opts.bf, opts.mbf, opts.verbose, crypt);
+    }
+
+    if (argc >= 3 && std::strcmp(argv[1], "finish") == 0)
+    {
+        TapeOpts opts;
+        opts.device = argv[2];
+        CryptOpts crypt;
+        auto extra = [&](const char *a, int &i, int argc, char **argv) -> bool {
+            return parse_crypt_opt(a, i, argc, argv, crypt);
+        };
+        if (!parse_tape_opts(argc, argv, 3, opts, argv[0], extra))
+        {
+            usage(argv[0]);
+            return 2;
+        }
+        if (opts.device.rfind("/dev/", 0) != 0 || crypt.card.empty() || crypt.encrypt || crypt.replace)
+        {
+            usage(argv[0]);
+            return 2;
+        }
+        return do_finish(opts.device, opts.mbf, opts.verbose, crypt);
+    }
+
+    if (argc >= 2 && std::strcmp(argv[1], "card") == 0)
+    {
+#ifdef TAPIR_ENCRYPTION
+        return mk::card_command(argc - 2, argv + 2);
+#else
+        std::fprintf(stderr, "mktapir: this build has no encryption support (it needs OpenSSL 3.5 or newer)\n");
+        return 1;
+#endif
     }
 
     usage(argv[0]);

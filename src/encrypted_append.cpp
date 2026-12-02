@@ -313,4 +313,42 @@ namespace tapir
         return ManifestToJson(manifest_);
     }
 
+    std::string StartEncryptedTape(IssuerCard &card)
+    {
+        try
+        {
+            EncryptedManifest manifest;
+            manifest.genesis = StartTape(card);
+            return ManifestToJson(manifest);
+        }
+        catch (const CardError &e)
+        {
+            throw AppendError(std::string("the issuer card cannot start a tape: ") + e.what());
+        }
+        catch (const std::invalid_argument &e)
+        {
+            throw AppendError(e.what()); // the key list holds a card this build cannot wrap to
+        }
+    }
+
+    std::string FinishEncryptedTape(std::string_view manifest_json, IssuerCard &card)
+    {
+        // The same checks as for an append: right tape, right card, history intact, not finished yet.
+        const EncryptedAppend checked(manifest_json, card);
+        EncryptedManifest manifest = checked.manifest();
+        const Hash tip = manifest.groups.empty() ? GenesisHash(manifest.genesis)
+                                                 : StatementHash(manifest.groups.back().statement);
+        try
+        {
+            manifest.final_signature = card.Finish(manifest.genesis.uuid, tip);
+        }
+        catch (const CardError &e)
+        {
+            throw AppendError(std::string("the issuer card refused to finish the tape: ") + e.what());
+        }
+        if (const ManifestResult result = VerifyManifest(manifest); !result)
+            throw AppendError("the finished tape does not verify: " + Describe(result));
+        return ManifestToJson(manifest);
+    }
+
 } // namespace tapir

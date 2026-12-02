@@ -124,6 +124,19 @@ namespace tapir
         bool finished_ = false;
     };
 
+    // Start an encrypted tape with the issuer card's current key list and return
+    // the tape-start manifest as JSON, to be written as the first tape file. Uses
+    // ONE signature of the card and adds the tape to its ledger. Throws AppendError
+    // if the card has no keys or no key list, cannot sign, or the list holds a card
+    // of a kind this build cannot wrap to.
+    std::string StartEncryptedTape(security::IssuerCard &card);
+
+    // Close an encrypted tape for good: verify the newest manifest, have the card
+    // sign the closing statement, and return the final manifest as JSON, to be
+    // written as the last tape file. Uses ONE signature of the card. Throws
+    // AppendError as EncryptedAppend's constructor does, or if the card refuses.
+    std::string FinishEncryptedTape(std::string_view manifest_json, security::IssuerCard &card);
+
 } // namespace tapir
 
 #endif // TAPIR_ENCRYPTED_APPEND_HPP

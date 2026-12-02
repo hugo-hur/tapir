@@ -324,9 +324,12 @@ static void test_runs()
     issuer.Logout();
 
     // Tape start: the manifest with no sessions is "tape file 0".
-    EncryptedManifest start;
-    start.genesis = StartTape(issuer);
-    const std::string json0 = ManifestToJson(start);
+    const std::string json0 = StartEncryptedTape(issuer);
+    {
+        const auto start = ManifestFromJson(json0);
+        CHECK(start && start->groups.empty() && VerifyManifest(*start).status == ManifestStatus::Ok);
+        CHECK(start && start->genesis.keys.wraps.size() == 2 && issuer.Ledger().size() == 1);
+    }
     const std::size_t B = BlockBytes(kBlockFactor), P = FramePlainBytes(kBlockFactor);
 
     // ·· run 1: a list of files ··
@@ -548,9 +551,8 @@ static void test_runs()
         small.GenerateKeys();
         small.LoadKeyList(key_list);
         small.Logout();
-        EncryptedManifest small_start;
-        small_start.genesis = StartTape(small); // uses its only signature
-        EncryptedAppend run(ManifestToJson(small_start), small);
+        const std::string small_start = StartEncryptedTape(small); // uses its only signature
+        EncryptedAppend run(small_start, small);
         run.CheckNames({"anything"}); // still possible: costs nothing
         CHECK_REFUSED(run.Begin(1, kBlockFactor), "refused to start a session");
 
@@ -561,12 +563,36 @@ static void test_runs()
         CHECK(!unwritable.WriteDataFile(read_only.get(), [](struct archive *) { return true; }));
     }
 
+    // ·· starting a tape that cannot be started ··
+    {
+        SoftIssuerCard blank(kAdminPin, 4);
+        CHECK_REFUSED(StartEncryptedTape(blank), "cannot start a tape");
+        // A key list with a card of a kind this build cannot wrap to: no tape, no signature.
+        SoftIssuerCard mixed(kAdminPin, 4);
+        mixed.Login(kAdminPin);
+        mixed.GenerateKeys();
+        std::vector<OpeningKey> list = key_list;
+        list.push_back(OpeningKey{"MLKEM768-P256", std::vector<std::byte>(1184), std::vector<std::byte>(65)});
+        mixed.LoadKeyList(list);
+        mixed.Logout();
+        CHECK_REFUSED(StartEncryptedTape(mixed), "cannot wrap to");
+        CHECK(mixed.Remaining() == 4 && mixed.Ledger().empty());
+    }
+
     // ·· finish: nothing more can be added ··
     {
-        EncryptedManifest finished = *m3;
-        finished.final_signature = issuer.Finish(m3->genesis.uuid, StatementHash(m3->groups.back().statement));
-        CHECK(VerifyManifest(finished).status == ManifestStatus::Ok);
-        CHECK_REFUSED(EncryptedAppend(ManifestToJson(finished), issuer), "has been finished");
+        const std::uint32_t before = issuer.Remaining();
+        const std::string final_json = FinishEncryptedTape(json3, issuer);
+        CHECK(issuer.Remaining() == before - 1);
+        const auto finished = ManifestFromJson(final_json);
+        CHECK(finished && finished->final_signature && VerifyManifest(*finished).status == ManifestStatus::Ok);
+        CHECK(finished && finished->groups.size() == 3);
+        CHECK_REFUSED(EncryptedAppend(final_json, issuer), "has been finished");
+        CHECK_REFUSED(FinishEncryptedTape(final_json, issuer), "has been finished");
+        // The card itself refuses too, whatever manifest it is shown.
+        CHECK_REFUSED(FinishEncryptedTape(json3, issuer), "refused to finish");
+        CHECK_REFUSED(EncryptedAppend(json3, issuer).Begin(9, kBlockFactor), "refused to start a session");
+        CHECK(issuer.Remaining() == before - 1);
     }
 }
 

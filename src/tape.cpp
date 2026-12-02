@@ -631,6 +631,32 @@ namespace tapir
         return write_data_and_manifest(block_factor, write_data, make_manifest, dtf);
     }
 
+    bool Tape::append_blocks(const std::function<bool(int fd, int data_tape_file)> &write_data,
+                             const std::function<std::string(int data_tape_file)> &make_manifest,
+                             int &out_dtf)
+    {
+        if (!eod())
+            return false;
+        const int dtf = file_number();
+        if (dtf < 0)
+            return false;
+        out_dtf = dtf;
+        if (write_data)
+        {
+            Fd fd(::open(dev_.c_str(), O_WRONLY));
+            if (!fd.valid())
+                return false;
+            const bool ok = write_data(fd.get(), dtf);
+            fd.reset(); // closing the write descriptor makes the st driver write the filemark
+            current_file_ = -1; // the drive is past the new file; let the next call ask it
+            if (!ok)
+                return false;
+        }
+        const std::string manifest = make_manifest(dtf);
+        return write_tape_file(mbf_, [&](struct archive *a)
+                               { return tar_write_member(a, "manifest.json", manifest); });
+    }
+
     bool Tape::open_write_at_eod(int block_factor,
                                 ArchiveWritePtr &out_ar, Fd &out_fd, int &out_tape_file)
     {

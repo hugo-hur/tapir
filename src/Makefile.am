@@ -13,6 +13,7 @@ libtapir_a_SOURCES += crypto.cpp crypto.hpp card.cpp card.hpp tape_keys.cpp tape
                       tape_format.cpp tape_format.hpp tape_manifest.cpp tape_manifest.hpp \
                       tape_stream.cpp tape_stream.hpp session_entries.cpp session_entries.hpp \
                       encrypted_append.cpp encrypted_append.hpp \
+                      soft_card_file.cpp soft_card_file.hpp \
                       byte_writer.hpp json_codec.hpp
 endif
 
@@ -30,6 +31,9 @@ tfsck_LDADD    = libtapir.a $(LIBARCHIVE_LIBS) $(CRYPTO_LIBS)
 
 # mktapir: build/convert the index (import existing tar tape files)
 mktapir_SOURCES  = mktapir.cpp
+if TAPIR_ENCRYPTION
+mktapir_SOURCES += mktapir_encrypted.cpp mktapir_encrypted.hpp
+endif
 mktapir_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(JSON_CFLAGS) $(CRYPTO_CFLAGS)
 mktapir_LDADD    = libtapir.a $(LIBARCHIVE_LIBS) $(CRYPTO_LIBS)
 
@@ -93,6 +97,14 @@ TESTS          += test_encrypted_append
 test_encrypted_append_SOURCES  = test_encrypted_append.cpp
 test_encrypted_append_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(CRYPTO_CFLAGS)
 test_encrypted_append_LDADD    = libtapir.a $(LIBARCHIVE_LIBS) $(CRYPTO_LIBS)
+
+# Software cards kept in files (development only): their state must survive
+# from one run to the next and never go backwards.
+check_PROGRAMS += test_soft_card_file
+TESTS          += test_soft_card_file
+test_soft_card_file_SOURCES  = test_soft_card_file.cpp
+test_soft_card_file_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(CRYPTO_CFLAGS)
+test_soft_card_file_LDADD    = libtapir.a $(LIBARCHIVE_LIBS) $(CRYPTO_LIBS)
 endif
 
 test_security_SOURCES  = test_security.cpp
