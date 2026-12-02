@@ -222,11 +222,11 @@ namespace tapir
             {
                 const auto version = vit->get<std::int64_t>();
                 if (version == kEncryptedManifestFormatVersion)
-                    throw std::runtime_error("manifest: this is an encrypted tape (manifest format 3); "
-                                             "its file list can only be read after unlocking the tape");
+                    throw UnsupportedManifest("manifest: this is an encrypted tape (manifest format 3); "
+                                              "its file list can only be read after unlocking the tape");
                 if (version > kManifestFormatVersion)
-                    throw std::runtime_error("manifest: format version " + std::to_string(version) +
-                                             " is newer than this tapir understands");
+                    throw UnsupportedManifest("manifest: format version " + std::to_string(version) +
+                                              " is newer than this tapir understands");
             }
             auto ait = root.find("archives");
             if (ait == root.end() || !ait->is_array())

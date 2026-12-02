@@ -181,6 +181,18 @@ static void test_manifest_generations_directory()
               .find("encrypted tape") != std::string::npos);
     CHECK(load_error(R"({"format_version":9,"archives":[]})").find("newer than") != std::string::npos);
     CHECK(load_error(R"({"format_version":2,"archives":[]})").empty());
+    // It is its own exception type, so that tools which fall back to a fresh index on a
+    // damaged manifest can tell the two apart and stop.
+    const auto unsupported = [](const char *text) {
+        Index i;
+        try { i.load(text); }
+        catch (const UnsupportedManifest &) { return true; }
+        catch (const std::exception &) { return false; }
+        return false;
+    };
+    CHECK(unsupported(R"({"format_version":3,"genesis":{},"groups":[]})"));
+    CHECK(unsupported(R"({"format_version":9,"archives":[]})"));
+    CHECK(!unsupported(R"({"format_version":2})")); // damaged, not unsupported
 }
 
 static void test_last_occurrence_wins()

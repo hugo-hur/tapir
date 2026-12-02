@@ -18,6 +18,7 @@
 #include <ctime>
 #include <map>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -65,12 +66,25 @@ namespace tapir
         int64_t block_offset = -1; // -1 = not recorded (header's byte offset within its block)
     };
 
+    // Thrown by Index::load for a manifest this class must leave alone: the manifest
+    // of an encrypted tape (format 3) or one written by a newer tapir. It is not the
+    // same as a damaged manifest. A caller that would otherwise fall back to a fresh
+    // index must stop instead: a plain manifest written after it would cut the tape's
+    // signed history off and hide every earlier file.
+    class UnsupportedManifest : public std::runtime_error
+    {
+    public:
+        using std::runtime_error::runtime_error;
+    };
+
     class Index
     {
     public:
         Index() { root_->is_dir = true; }
 
-        void load(const std::string &manifest_json); // throws on malformed input
+        // Throws on malformed input; throws UnsupportedManifest (see above) for an
+        // encrypted or newer manifest.
+        void load(const std::string &manifest_json);
 
         const Node *resolve(const std::string &path) const;
         Node *resolve(const std::string &path);

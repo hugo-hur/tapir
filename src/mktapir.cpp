@@ -77,6 +77,13 @@ static int do_import(const std::string &dev, const std::vector<int> &files, int 
                 idx.load(manifest);
                 std::fprintf(stderr, "mktapir: loaded existing index (%zu file(s))\n", idx.flat().size());
             }
+            catch (const UnsupportedManifest &ex)
+            {
+                // Not damage: starting a fresh plain index here would cut off the tape's history.
+                std::fprintf(stderr, "mktapir: %s\nmktapir: refusing to write a plain index onto this tape\n",
+                             ex.what());
+                return 1;
+            }
             catch (const std::exception &ex)
             {
                 std::fprintf(stderr, "mktapir: existing manifest unreadable (%s); starting fresh\n", ex.what());
@@ -417,6 +424,13 @@ static int do_append(const std::string &dev, const std::string &tarpath,
         {
             idx.load(manifest);
             std::fprintf(stderr, "mktapir: loaded existing index (%zu file(s))\n", idx.flat().size());
+        }
+        catch (const UnsupportedManifest &ex)
+        {
+            // Not damage: starting a fresh plain index here would cut off the tape's history.
+            std::fprintf(stderr, "mktapir: %s\nmktapir: refusing to write a plain index onto this tape\n",
+                         ex.what());
+            return 1;
         }
         catch (const std::exception &ex)
         {
