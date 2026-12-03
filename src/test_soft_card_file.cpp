@@ -164,6 +164,7 @@ static void test_issuer_state_survives()
         // Run 4: the card continues exactly where it stopped.
         const auto card = OpenIssuerCard("soft:issuer.card");
         CHECK(card->Remaining() == 4);
+        CHECK(card->HeldBack() == 2); // the open session's statement and the tape's closing
         const auto ledger = card->Ledger();
         CHECK(ledger.size() == 1 && ledger[0].uuid == genesis.uuid && ledger[0].sessions == 1 && !ledger[0].finished);
         CHECK(ledger[0].session_open && ledger[0].newest == GenesisHash(genesis)); // the open session survived
@@ -189,7 +190,7 @@ static void test_issuer_state_survives()
     }
     {
         const auto card = OpenIssuerCard("soft:issuer.card");
-        CHECK(card->Remaining() == 1 && card->Ledger()[0].finished);
+        CHECK(card->Remaining() == 1 && card->HeldBack() == 0 && card->Ledger()[0].finished);
         CHECK_CARD_ERROR(card->BeginSession(genesis.uuid, tip, tip), CardStatus::TapeFinished);
         CHECK(card->Remaining() == 1); // a refusal costs nothing, on disk as in memory
     }

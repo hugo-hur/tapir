@@ -753,36 +753,103 @@ static void test_foreign_wraps(std::vector<SoftOpeningCard> &cards, std::span<co
 
 static void test_issuer_supply(std::span<const OpeningKey> key_list)
 {
-    std::puts("-- issuer card: the signature supply runs out and nothing else changes");
-    SoftIssuerCard issuer = make_issuer(key_list, 3);
-    CHECK(issuer.Remaining() == 3);
+    std::puts("-- issuer card: signatures are held back, so what was started can always be ended");
+    const Hash any = hash_of("x");
+    SoftIssuerCard issuer = make_issuer(key_list, 4);
+    CHECK(issuer.Remaining() == 4 && issuer.HeldBack() == 0);
     const TapeGenesis genesis = StartTape(issuer);
     const Hash start = GenesisHash(genesis);
-    CHECK(issuer.Remaining() == 2);
+    CHECK(issuer.Remaining() == 3 && issuer.HeldBack() == 1); // one is kept for closing this tape
     WriteSession s1 = BeginWriteSession(issuer, genesis, start, 1, kBf);
     CHECK(s1.record.generation == 1);
-    CHECK(issuer.Remaining() == 1);
+    CHECK(issuer.Remaining() == 2 && issuer.HeldBack() == 2); // and one for this session's statement
 
-    // A session is only started while a second signature is left to end it. So
-    // the open session cannot be pushed aside by one that could never finish.
-    const Hash any = hash_of("x");
+    // Both signatures that are left are spoken for. The open session cannot be
+    // pushed aside by one that could never be ended, and no tape is started.
     CHECK_CARD_ERROR(issuer.BeginSession(genesis.uuid, start, any), CardStatus::SupplyExhausted);
     CHECK_CARD_ERROR(BeginWriteSession(issuer, genesis, start, 1, kBf), CardStatus::SupplyExhausted);
-    CHECK(issuer.Remaining() == 1 && issuer.Ledger()[0].session_open && issuer.Ledger()[0].sessions == 1);
-    const CardSignature statement_sig = EndWriteSession(issuer, s1, any);
-    CHECK(issuer.Remaining() == 0);
-
-    CHECK_CARD_ERROR(issuer.BeginSession(genesis.uuid, any, any), CardStatus::SupplyExhausted);
-    CHECK_CARD_ERROR(issuer.Finish(genesis.uuid, any), CardStatus::SupplyExhausted);
     CHECK_CARD_ERROR(issuer.NewTape(any), CardStatus::SupplyExhausted);
     CHECK_CARD_ERROR(StartTape(issuer), CardStatus::SupplyExhausted);
+    CHECK(issuer.Remaining() == 2 && issuer.Ledger().size() == 1 && issuer.Ledger()[0].session_open &&
+          issuer.Ledger()[0].sessions == 1);
+    const CardSignature statement_sig = EndWriteSession(issuer, s1, any);
+    CHECK(issuer.Remaining() == 1 && issuer.HeldBack() == 1);
 
-    // No session was counted, no tape appeared and the tape was not closed by the failed calls.
-    const auto ledger = issuer.Ledger();
-    CHECK(ledger.size() == 1 && ledger[0].sessions == 1 && !ledger[0].finished && ledger[0].newest == any);
-    CHECK(issuer.Remaining() == 0);
+    // The last signature belongs to the closing. Nothing else gets it.
+    CHECK_CARD_ERROR(issuer.BeginSession(genesis.uuid, any, any), CardStatus::SupplyExhausted);
+    CHECK_CARD_ERROR(issuer.NewTape(any), CardStatus::SupplyExhausted);
+    CHECK_CARD_ERROR(StartTape(issuer), CardStatus::SupplyExhausted);
+    {
+        // No session was counted, no tape appeared and the tape was not closed by the failed calls.
+        const auto ledger = issuer.Ledger();
+        CHECK(ledger.size() == 1 && ledger[0].sessions == 1 && !ledger[0].finished && ledger[0].newest == any);
+        CHECK(issuer.Remaining() == 1 && issuer.HeldBack() == 1);
+    }
+    const CardSignature final_sig = issuer.Finish(genesis.uuid, any);
+    CHECK(VerifyFinal(issuer.PublicKey(), genesis.uuid, any, final_sig));
+    CHECK(issuer.Remaining() == 0 && issuer.HeldBack() == 0 && issuer.Ledger()[0].finished);
+    CHECK_CARD_ERROR(issuer.NewTape(any), CardStatus::SupplyExhausted);
 
-    // What it did sign still verifies, and another card's key does not accept it.
+    // A tape that could never be closed is not started: one signature is not enough for one.
+    {
+        SoftIssuerCard one = make_issuer(key_list, 1);
+        CHECK_CARD_ERROR(StartTape(one), CardStatus::SupplyExhausted);
+        CHECK(one.Remaining() == 1 && one.HeldBack() == 0 && one.Ledger().empty());
+        // Two start a tape and close it, with no session in between.
+        SoftIssuerCard two = make_issuer(key_list, 2);
+        const TapeGenesis empty_tape = StartTape(two);
+        CHECK(two.Remaining() == 1 && two.HeldBack() == 1);
+        CHECK_CARD_ERROR(BeginWriteSession(two, empty_tape, GenesisHash(empty_tape), 1, kBf),
+                         CardStatus::SupplyExhausted);
+        CHECK(VerifyFinal(two.PublicKey(), empty_tape.uuid, GenesisHash(empty_tape),
+                          two.Finish(empty_tape.uuid, GenesisHash(empty_tape))));
+        CHECK(two.Remaining() == 0 && two.HeldBack() == 0);
+    }
+
+    // Two open tapes on one card. What is held back counts every open tape and
+    // every open session, whichever tape asks.
+    {
+        SoftIssuerCard card = make_issuer(key_list, 8);
+        const TapeGenesis a = StartTape(card);
+        const TapeGenesis b = StartTape(card);
+        CHECK(card.Remaining() == 6 && card.HeldBack() == 2);
+        WriteSession a1 = BeginWriteSession(card, a, GenesisHash(a), 1, kBf);
+        CHECK(card.Remaining() == 5 && card.HeldBack() == 3);
+        WriteSession b1 = BeginWriteSession(card, b, GenesisHash(b), 1, kBf);
+        CHECK(card.Remaining() == 4 && card.HeldBack() == 4);
+        // Everything left is spoken for: a's statement and closing, b's statement and closing.
+        CHECK_CARD_ERROR(StartTape(card), CardStatus::SupplyExhausted);
+        CHECK_CARD_ERROR(BeginWriteSession(card, a, GenesisHash(a), 1, kBf), CardStatus::SupplyExhausted);
+        CHECK(card.Ledger()[0].session_open && card.Ledger()[0].sessions == 1); // a's session was not abandoned
+        const Hash a_statement = hash_of("statement of a1");
+        const Hash b_statement = hash_of("statement of b1");
+        EndWriteSession(card, a1, a_statement);
+        EndWriteSession(card, b1, b_statement);
+        CHECK(card.Remaining() == 2 && card.HeldBack() == 2);
+        CHECK_CARD_ERROR(BeginWriteSession(card, a, a_statement, 2, kBf), CardStatus::SupplyExhausted);
+        CHECK_CARD_ERROR(BeginWriteSession(card, b, b_statement, 2, kBf), CardStatus::SupplyExhausted);
+        card.Finish(a.uuid, a_statement);
+        card.Finish(b.uuid, b_statement);
+        CHECK(card.Remaining() == 0 && card.HeldBack() == 0);
+        CHECK(card.Ledger()[0].finished && card.Ledger()[1].finished);
+    }
+
+    // A session that replaces an abandoned one takes over the signature held back
+    // for it, and closing a tape with an open session gives both back.
+    {
+        SoftIssuerCard card = make_issuer(key_list, 5);
+        const TapeGenesis tape = StartTape(card);
+        WriteSession stopped = BeginWriteSession(card, tape, GenesisHash(tape), 1, kBf);
+        CHECK(card.Remaining() == 3 && card.HeldBack() == 2);
+        WriteSession next = BeginWriteSession(card, tape, GenesisHash(tape), 1, kBf); // costs one, holds back no more
+        CHECK(next.record.generation == 2 && card.Remaining() == 2 && card.HeldBack() == 2);
+        CHECK_CARD_ERROR(EndWriteSession(card, stopped, any), CardStatus::NoOpenSession);
+        CHECK(card.Remaining() == 2);
+        card.Finish(tape.uuid, GenesisHash(tape)); // session 2 is abandoned with it
+        CHECK(card.Remaining() == 1 && card.HeldBack() == 0);
+    }
+
+    // What the first card signed still verifies, and another card's key does not accept it.
     CHECK(VerifyGenesis(genesis));
     CHECK(VerifySessionStart(genesis, s1.record, 1, kBf));
     CHECK(VerifyStatementSignature(issuer.PublicKey(), genesis.uuid, 1, any, statement_sig));

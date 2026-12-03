@@ -200,6 +200,8 @@ namespace tapir::mk
                 std::printf("  fingerprint        %s\n", Hex(IssuerFingerprint(key)).c_str());
                 std::printf("  signature scheme   %u\n", static_cast<unsigned>(key.scheme));
                 std::printf("  signatures left    %u\n", card->Remaining());
+                std::printf("  held back          %u (to end open sessions and close open tapes)\n",
+                            card->HeldBack());
                 const auto key_list = card->KeyList();
                 std::printf("  key list           %zu opening card(s)\n", key_list.size());
                 for (const OpeningKey &k : key_list)
@@ -250,10 +252,15 @@ namespace tapir::mk
         void ReportCardSupply(IssuerCard &card)
         {
             const std::uint32_t left = card.Remaining();
-            std::fprintf(stderr, "mktapir: the issuer card has %u signature(s) left\n", left);
-            if (left < 32)
-                std::fprintf(stderr, "mktapir: WARNING: the card's signing key is nearly used up; "
-                                     "a tape start and a finish need one signature each, an append two\n");
+            const std::uint32_t held = card.HeldBack();
+            // The card keeps left >= held. A card file written before that rule may not.
+            const std::uint32_t free = left > held ? left - held : 0;
+            std::fprintf(stderr, "mktapir: the issuer card has %u signature(s) left, %u of them held back "
+                                 "to end open sessions and close open tapes\n", left, held);
+            if (free < 32)
+                std::fprintf(stderr, "mktapir: WARNING: the card's signing key is nearly used up: %u signature(s) "
+                                     "are free. An append needs two, a new tape two (its start, and one "
+                                     "held back for its closing)\n", free);
         }
     } // namespace
 

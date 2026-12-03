@@ -242,6 +242,23 @@ namespace tapir::security
 
     std::uint32_t SoftIssuerCard::Remaining() { return supply_ - next_number_; }
 
+    std::uint32_t SoftIssuerCard::HeldBack()
+    {
+        std::uint32_t held = 0;
+        for (const auto &[uuid, tape] : tapes_)
+            if (!tape.finished)
+                held += tape.open != 0 ? 2 : 1; // its closing, and its open session's statement
+        return held;
+    }
+
+    void SoftIssuerCard::RequireSupply(std::uint64_t needed, const char *what)
+    {
+        if (Remaining() < needed)
+            throw CardError(CardStatus::SupplyExhausted,
+                            std::string("issuer card: too few signatures left to ") + what +
+                                "; the rest are held back to end open sessions and close open tapes");
+    }
+
     std::vector<IssuerCard::LedgerEntry> SoftIssuerCard::Ledger()
     {
         std::vector<LedgerEntry> out;
@@ -274,6 +291,10 @@ namespace tapir::security
         while (tapes_.contains(uuid)) // 122 random bits: will not happen, but a card must be sure
             uuid = RandomUuid();
 
+        // The start itself, and the closing this tape will need one day, on top of
+        // what is held back already. A tape that could never be closed is not started.
+        RequireSupply(std::uint64_t{HeldBack()} + 2, "start a tape");
+
         // Sign first: if the supply is used up, no tape may appear in the ledger.
         const std::vector<std::byte> message = GenesisMessage(uuid, KeyListHash(key_list_), tape_keys_hash);
         CardSignature sig = Sign(message);
@@ -303,11 +324,10 @@ namespace tapir::security
             throw CardError(CardStatus::WrongPrevious,
                             "issuer card: the session does not continue from a statement this card signed");
 
-        // A session needs a second signature to end. Starting one with the last
-        // signature would leave a session that can never be closed.
-        if (supply_ - next_number_ < 2)
-            throw CardError(CardStatus::SupplyExhausted,
-                            "issuer card: too few signatures left to start and end a session");
+        // The start itself, and the statement that ends this session, on top of
+        // what is held back already (this tape's closing among it). A session that
+        // replaces an abandoned one takes over the signature held back for that one.
+        RequireSupply(std::uint64_t{HeldBack()} + (tape.open == 0 ? 2 : 1), "start a session");
 
         // Nothing changes until the signature exists: a refusal costs nothing.
         const std::uint64_t generation = tape.sessions + 1;

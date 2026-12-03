@@ -197,6 +197,11 @@ namespace tapir::security
         // Signatures the key can still make. Each NewTape, BeginSession, EndSession
         // and Finish uses one, so a tape with N sessions costs 2N + 2.
         virtual std::uint32_t Remaining() = 0;
+        // How many of those the card holds back: one to close each open tape and
+        // one to end each open session. NewTape and BeginSession are refused
+        // (SupplyExhausted) when they would eat into that, so what the card has
+        // started it can always end: Remaining() >= HeldBack() at all times.
+        virtual std::uint32_t HeldBack() = 0;
 
         // The card's own record of every tape it started.
         struct LedgerEntry
@@ -327,6 +332,7 @@ namespace tapir::security
         IssuerPublicKey PublicKey() override;
         std::vector<OpeningKey> KeyList() override;
         std::uint32_t Remaining() override;
+        std::uint32_t HeldBack() override;
         std::vector<LedgerEntry> Ledger() override;
         SecureBytes<kKeySize> NameKey(const TapeUuid &uuid) override;
         NewTapeResult NewTape(const Hash &tape_keys_hash) override;
@@ -364,6 +370,9 @@ namespace tapir::security
 
         const Keys &RequireKeys() const;
         TapeState &RequireOpenTape(const TapeUuid &uuid);
+        // Refuses (SupplyExhausted) unless `needed` signatures are left: the one
+        // about to be made plus everything held back once it has been made.
+        void RequireSupply(std::uint64_t needed, const char *what);
         // Takes the next number from the supply, then signs. The number is spent
         // even if signing fails afterwards: a stateful scheme must never reuse one.
         CardSignature Sign(std::span<const std::byte> message);

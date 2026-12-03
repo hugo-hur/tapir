@@ -129,6 +129,7 @@ namespace tapir::security
             IssuerPublicKey PublicKey() override { return card_.PublicKey(); }
             std::vector<OpeningKey> KeyList() override { return card_.KeyList(); }
             std::uint32_t Remaining() override { return card_.Remaining(); }
+            std::uint32_t HeldBack() override { return card_.HeldBack(); }
             std::vector<LedgerEntry> Ledger() override { return card_.Ledger(); }
             SecureBytes<kKeySize> NameKey(const TapeUuid &uuid) override { return card_.NameKey(uuid); }
 

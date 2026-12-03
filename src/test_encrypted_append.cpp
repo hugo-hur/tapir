@@ -545,13 +545,15 @@ static void test_runs()
         SoftIssuerCard blank(kAdminPin, 4);
         CHECK_REFUSED(EncryptedAppend(json3, blank), "cannot be used");
 
-        // A card with no signatures left: the run stops at Begin, the tape is untouched.
-        SoftIssuerCard small(kAdminPin, 1);
+        // A card whose last signature is held back for closing its tape: the run
+        // stops at Begin, the tape is untouched.
+        SoftIssuerCard small(kAdminPin, 2);
         small.Login(kAdminPin);
         small.GenerateKeys();
         small.LoadKeyList(key_list);
         small.Logout();
-        const std::string small_start = StartEncryptedTape(small); // uses its only signature
+        const std::string small_start = StartEncryptedTape(small); // one spent, one kept for the closing
+        CHECK(small.Remaining() == 1 && small.HeldBack() == 1);
         EncryptedAppend run(small_start, small);
         run.CheckNames({"anything"}); // still possible: costs nothing
         CHECK_REFUSED(run.Begin(1, kBlockFactor), "refused to start a session");
@@ -577,6 +579,14 @@ static void test_runs()
         mixed.Logout();
         CHECK_REFUSED(StartEncryptedTape(mixed), "cannot wrap to");
         CHECK(mixed.Remaining() == 4 && mixed.Ledger().empty());
+        // A card with one signature: the tape could be started but never closed, so it is not started.
+        SoftIssuerCard last(kAdminPin, 1);
+        last.Login(kAdminPin);
+        last.GenerateKeys();
+        last.LoadKeyList(key_list);
+        last.Logout();
+        CHECK_REFUSED(StartEncryptedTape(last), "too few signatures left to start a tape");
+        CHECK(last.Remaining() == 1 && last.Ledger().empty());
     }
 
     // ·· a run that stops halfway, and a manifest that never reached the tape ··
