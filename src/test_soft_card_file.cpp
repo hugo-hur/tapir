@@ -149,6 +149,10 @@ static void test_issuer_state_survives()
         // Run 3: start a tape and write one session.
         const auto card = OpenIssuerCard("soft:issuer.card");
         CHECK(card->KeyList() == key_list && card->PublicKey() == issuer_key);
+        // The list was loaded in an earlier run; no later run can load another.
+        card->Login(kAdminPin);
+        CHECK_CARD_ERROR(card->LoadKeyList(key_list), CardStatus::AlreadyInitialised);
+        card->Logout();
         genesis = StartTape(*card);
         CHECK(card->Remaining() == 5);
         const WriteSession s1 = BeginWriteSession(*card, genesis.uuid, genesis.keys.tape_pub, GenesisHash(genesis));

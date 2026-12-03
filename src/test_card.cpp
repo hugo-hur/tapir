@@ -161,6 +161,10 @@ static void test_issuer_lifecycle(std::span<const OpeningKey> key_list)
     CHECK_CARD_ERROR(card.LoadKeyList(key_list), CardStatus::PinRequired);
     card.Login(kAdminPin);
     card.LoadKeyList(key_list);
+    // Once: the list cannot be replaced, shortened or even loaded again as it is.
+    CHECK_CARD_ERROR(card.LoadKeyList(key_list), CardStatus::AlreadyInitialised);
+    CHECK_CARD_ERROR(card.LoadKeyList(key_list.first(1)), CardStatus::AlreadyInitialised);
+    CHECK_CARD_ERROR(card.LoadKeyList({}), CardStatus::AlreadyInitialised);
     card.Logout();
     CHECK(card.KeyList().size() == key_list.size());
     CHECK(KeyListHash(card.KeyList()) == KeyListHash(key_list));
@@ -406,18 +410,19 @@ static void test_tape_life(std::vector<SoftOpeningCard> &cards, std::span<const 
     CHECK(issuer.Ledger()[0].finished && issuer.Ledger()[0].sessions == 2);
 
     // ·· a second tape on the same card ··
-    std::puts("-- a second tape: its own UUID, key pair and name key; key list replaced");
+    std::puts("-- a second tape: its own UUID, key pair and name key; the key list cannot be replaced");
     SoftOpeningCard late_card(kClientPin, 4);
     const std::vector<OpeningKey> new_list{key_list[0], late_card.PublicKey()};
     issuer.Login(kAdminPin);
-    issuer.LoadKeyList(new_list);
+    CHECK_CARD_ERROR(issuer.LoadKeyList(new_list), CardStatus::AlreadyInitialised);
     issuer.Logout();
+    CHECK(KeyListHash(issuer.KeyList()) == KeyListHash(key_list));
     const TapeGenesis genesis2 = StartTape(issuer);
     CHECK(VerifyGenesis(genesis2));
-    CHECK(VerifyGenesis(genesis)); // the old tape is untouched by the new list
     CHECK(genesis2.uuid != genesis.uuid);
-    CHECK(genesis2.keys.wraps.size() == 2);
-    CHECK(genesis2.key_list_hash == KeyListHash(new_list) && genesis2.key_list_hash != genesis.key_list_hash);
+    CHECK(genesis2.keys.wraps.size() == key_list.size());
+    CHECK(genesis2.key_list_hash == genesis.key_list_hash); // the same clients as the first tape
+    CHECK(HybridPublicHash(genesis2.keys.tape_pub) != HybridPublicHash(genesis.keys.tape_pub));
     CHECK(genesis2.signature.number == 4);
     WriteSession t2s1 = BeginWriteSession(issuer, genesis2.uuid, genesis2.keys.tape_pub, GenesisHash(genesis2));
     CHECK(t2s1.record.generation == 1); // sessions are numbered per tape
@@ -425,6 +430,18 @@ static void test_tape_life(std::vector<SoftOpeningCard> &cards, std::span<const 
     // A session of tape 2 does not verify as a session of tape 1.
     CHECK(!VerifySessionRecord(issuer_key, genesis.uuid, t2s1.record));
     CHECK(issuer.Ledger().size() == 2 && issuer.Ledger()[1].uuid == genesis2.uuid);
+
+    // A changed set of opening cards means another issuer card, with its own key.
+    SoftIssuerCard issuer_b = make_issuer(new_list, 4);
+    const TapeGenesis genesis3 = StartTape(issuer_b);
+    CHECK(VerifyGenesis(genesis3));
+    CHECK(VerifyGenesis(genesis)); // the old tape is untouched by the new card
+    CHECK(genesis3.keys.wraps.size() == 2);
+    CHECK(genesis3.key_list_hash == KeyListHash(new_list) && genesis3.key_list_hash != genesis.key_list_hash);
+    CHECK(genesis3.issuer != issuer_key && genesis3.signature.number == 0); // its own key, its own numbering
+    WriteSession t3s1 = BeginWriteSession(issuer_b, genesis3.uuid, genesis3.keys.tape_pub, GenesisHash(genesis3));
+    CHECK(VerifySessionRecord(issuer_b.PublicKey(), genesis3.uuid, t3s1.record));
+    CHECK(!VerifySessionRecord(issuer_key, genesis3.uuid, t3s1.record));
 
     // ·· restore ··
     std::puts("-- restore: any one opening card and its PIN open the tape");
@@ -466,17 +483,17 @@ static void test_tape_life(std::vector<SoftOpeningCard> &cards, std::span<const 
                         s1.data_key));
     }
 
-    // Tape 2 was started after the key list changed: card 0 and the late card open it, card 1 does not.
+    // Tape 3 was started by the card with the other list: card 0 and the late card open it, card 1 does not.
     cards[0].Login(kClientPin);
-    CHECK(UnwrapTapeKey(cards[0], genesis2.keys).status == UnwrapStatus::Ok);
+    CHECK(UnwrapTapeKey(cards[0], genesis3.keys).status == UnwrapStatus::Ok);
     cards[0].Logout();
     late_card.Login(kClientPin);
     {
-        UnwrapResult opened = UnwrapTapeKey(late_card, genesis2.keys);
+        UnwrapResult opened = UnwrapTapeKey(late_card, genesis3.keys);
         CHECK(opened.status == UnwrapStatus::Ok);
         if (opened.tape_secret)
-            CHECK(same_key(OpenSession(*opened.tape_secret, genesis2.keys.tape_pub, genesis2.uuid, t2s1.record).data_key,
-                           t2s1.data_key));
+            CHECK(same_key(OpenSession(*opened.tape_secret, genesis3.keys.tape_pub, genesis3.uuid, t3s1.record).data_key,
+                           t3s1.data_key));
         // A card added later cannot open a tape started before it was in the list.
         const std::uint32_t before = late_card.UnwrapsRemaining();
         UnwrapResult old_tape = UnwrapTapeKey(late_card, genesis.keys);
@@ -485,7 +502,7 @@ static void test_tape_life(std::vector<SoftOpeningCard> &cards, std::span<const 
     }
     late_card.Logout();
     cards[1].Login(kClientPin);
-    CHECK(UnwrapTapeKey(cards[1], genesis2.keys).status == UnwrapStatus::NotARecipient);
+    CHECK(UnwrapTapeKey(cards[1], genesis3.keys).status == UnwrapStatus::NotARecipient);
 
     // ·· damaged wraps (card 1 is still logged in) ··
     std::puts("-- restore: damaged wraps are reported, never opened to a wrong key");
@@ -641,24 +658,25 @@ static void test_foreign_wraps(std::vector<SoftOpeningCard> &cards, std::span<co
     {
         std::vector<OpeningKey> mixed(key_list.begin(), key_list.end());
         mixed.push_back(foreign_card.key);
-        issuer.Login(kAdminPin);
-        issuer.LoadKeyList(mixed);
-        CHECK(issuer.KeyList() == mixed);
+        // A list is loaded once, so this needs a card of its own.
+        SoftIssuerCard picky(kAdminPin, 4);
+        picky.Login(kAdminPin);
+        picky.GenerateKeys();
         std::vector<OpeningKey> nonsense = mixed;
         nonsense[0].suite = "has space";
-        CHECK_CARD_ERROR(issuer.LoadKeyList(nonsense), CardStatus::InvalidArgument);
+        CHECK_CARD_ERROR(picky.LoadKeyList(nonsense), CardStatus::InvalidArgument);
         nonsense = mixed;
         nonsense[3].trad.clear();
-        CHECK_CARD_ERROR(issuer.LoadKeyList(nonsense), CardStatus::InvalidArgument);
-        CHECK(issuer.KeyList() == mixed); // a refused list changes nothing
-        issuer.Logout();
+        CHECK_CARD_ERROR(picky.LoadKeyList(nonsense), CardStatus::InvalidArgument);
+        CHECK(picky.KeyList().empty()); // a refused list changes nothing, and uses up nothing
+        picky.LoadKeyList(mixed);
+        CHECK(picky.KeyList() == mixed);
+        picky.Logout();
 
         // This writer cannot wrap to the fourth card, so it starts no tape at all,
         // and the card's signature supply is untouched.
-        const std::uint32_t before = issuer.Remaining();
-        const std::size_t tapes = issuer.Ledger().size();
-        CHECK_THROWS(StartTape(issuer));
-        CHECK(issuer.Remaining() == before && issuer.Ledger().size() == tapes);
+        CHECK_THROWS(StartTape(picky));
+        CHECK(picky.Remaining() == 4 && picky.Ledger().empty());
     }
 }
 

@@ -111,8 +111,9 @@ namespace tapir::mk
                          "      of N signatures (default 1024). Its administration PIN is read from\n"
                          "      TAPIR_CARD_ADMIN_PIN or typed.\n"
                          "  load-keys <issuer-card> <opening-card>...\n"
-                         "      Replace the issuer card's key list with the public keys of the given\n"
-                         "      opening cards. Needs the administration PIN. Affects tapes started later.\n"
+                         "      Load the public keys of the given opening cards into the issuer card.\n"
+                         "      Needs the administration PIN. Works once: the list cannot be changed\n"
+                         "      afterwards, so name every opening card of the client here.\n"
                          "  show <card>\n"
                          "      Print what a card says about itself. No PIN needed.\n"
                          "A card is named as soft:<path> (a software card file).\n");

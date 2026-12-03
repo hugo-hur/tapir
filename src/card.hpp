@@ -56,7 +56,7 @@ namespace tapir::security
     enum class CardStatus
     {
         NotInitialised,     // the card has no keys yet
-        AlreadyInitialised, // keys exist; replacing them is a separate, undecided procedure
+        AlreadyInitialised, // the keys, or the key list, exist already; neither can be replaced
         PinRequired,        // the command needs a successful Login first
         WrongPin,
         PinBlocked,         // too many wrong PINs
@@ -233,7 +233,8 @@ namespace tapir::security
         virtual void Logout() = 0;
         // Make the signing key and the card secret inside the card. Once.
         virtual IssuerPublicKey GenerateKeys() = 0;
-        // Replace the client's key list. Affects tapes started afterwards only.
+        // Load the client's key list. Once: a card that holds a list refuses every
+        // later load, so a new or replaced opening card means a new issuer card.
         virtual void LoadKeyList(std::span<const OpeningKey> key_list) = 0;
     };
 

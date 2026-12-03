@@ -303,6 +303,11 @@ namespace tapir::security
     void SoftIssuerCard::LoadKeyList(std::span<const OpeningKey> key_list)
     {
         pin_.Require();
+        // Once. A card that has a list can never be pointed at other client keys,
+        // not even by whoever knows the administration PIN.
+        if (!key_list_.empty())
+            throw CardError(CardStatus::AlreadyInitialised,
+                            "issuer card: a key list is already loaded and cannot be replaced");
         if (key_list.empty())
             throw CardError(CardStatus::InvalidArgument, "issuer card: the key list must not be empty");
         // The card keeps the keys as they are and does not judge their suites;
