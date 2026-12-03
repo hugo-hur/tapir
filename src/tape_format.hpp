@@ -19,7 +19,7 @@
 //     the last frame is marked, so a file cut short is noticed.
 //   * A hash tree over all blocks, header included, gives one root. The
 //     session's statement holds that root and the hash of the statement before
-//     it, and is signed with the session key. One signature on the newest
+//     it, and is signed by the issuer card. One signature on the newest
 //     statement therefore covers every block of every session back to the tape
 //     start, and a verifier needs nothing but the tape.
 //
@@ -124,11 +124,11 @@ namespace tapir::security
     // ── header blocks ────────────────────────────────────────────────────────────
     //
     // Everything needed to attribute and open one data file even if every
-    // manifest is lost: the tape-start record with the wraps, this session's
-    // certificate and encapsulation, and the session key's signature on
-    //
-    //   "tapir/v2/header" ‖ uuid ‖ generation ‖ data_tape_file ‖ block_factor
-    //                     ‖ H(C ‖ E) ‖ H(genesis)
+    // manifest is lost: the tape-start record with the wraps, and this session's
+    // number, encapsulation and start signature. The issuer card made that
+    // signature before the first block was written; it covers the tape, the
+    // session number, what the session continues from, this tape file number,
+    // the blocking factor and the encapsulation (SessionStartMessage in card.hpp).
     //
     // On tape: the line "tapir-session-v2 <length of the JSON>\n", the JSON, then
     // zero bytes up to a whole number of blocks.
@@ -138,20 +138,11 @@ namespace tapir::security
         SessionRecord session;
         std::uint32_t data_tape_file = 0;
         std::uint32_t block_factor = 0;
-        std::vector<std::byte> signature; // by the session key
     };
 
-    // SHA-256(C ‖ E) of a session's encapsulation, as headers and statements refer to it.
-    Hash EncapsulationHash(const SessionRecord &session);
-
-    // The fields of that message, without the label (SignHeader adds it).
-    std::vector<std::byte> HeaderMessage(const TapeUuid &uuid, std::uint64_t generation,
-                                         std::uint32_t data_tape_file, std::uint32_t block_factor,
-                                         const Hash &encapsulation_hash, const Hash &genesis_hash);
-
-    // Build and sign the header of a session's data file.
-    SessionHeader MakeHeader(const TapeGenesis &genesis, const WriteSession &session, std::uint32_t data_tape_file,
-                             std::uint32_t block_factor);
+    // The header of a session's data file. Nothing is signed here: the start
+    // signature is already in the session.
+    SessionHeader MakeHeader(const TapeGenesis &genesis, const WriteSession &session);
 
     // The header as whole tape blocks (a multiple of BlockBytes(header.block_factor)).
     std::vector<std::byte> EncodeHeader(const SessionHeader &header);
@@ -169,12 +160,11 @@ namespace tapir::security
     enum class HeaderStatus
     {
         Ok,
-        BadGenesis,            // the issuer card's tape-start signature does not verify
-        BadSessionCertificate, // the issuer card did not certify this session key for this tape
-        BadSignature,          // the session key did not sign this header
+        BadGenesis,      // the issuer card's tape-start signature does not verify
+        BadSessionStart, // the issuer card did not start this session, as this tape file, for this tape
     };
-    // Checks the three signatures of a header against each other. Whether the
-    // issuer key itself is trusted is the caller's question (IssuerFingerprint).
+    // Checks the two signatures of a header. Whether the issuer key itself is
+    // trusted is the caller's question (IssuerFingerprint).
     [[nodiscard]] HeaderStatus VerifyHeader(const SessionHeader &header);
 
     // The tape-start record alone, as JSON text: the form the manifest embeds.
@@ -183,7 +173,7 @@ namespace tapir::security
 
     // ── statement ────────────────────────────────────────────────────────────────
     //
-    // What one session claims, in fixed binary form. The session key signs its
+    // What one session claims, in fixed binary form. The issuer card signs its
     // hash; the next statement repeats that hash as `prev`.
     struct Statement
     {
@@ -208,16 +198,14 @@ namespace tapir::security
     // ── the chain of a whole tape ────────────────────────────────────────────────
     //
     // What the newest manifest holds: the tape start, every statement, and the
-    // signature material of the newest session only. Each statement vouches for
-    // the one before it through `prev`, so the one signature on the newest
-    // statement covers them all.
+    // card's signature on the newest statement only. Each statement vouches for
+    // the one before it through `prev`, so that one signature covers them all.
     struct TapeChain
     {
         TapeGenesis genesis;
-        std::vector<Statement> statements;         // oldest first; empty right after tape start
-        std::optional<SessionRecord> newest;       // session of the last statement
-        std::vector<std::byte> newest_signature;   // its session key's signature on that statement
-        std::optional<CardSignature> final_signature; // present once the tape was finished
+        std::vector<Statement> statements;             // oldest first; empty right after tape start
+        std::optional<CardSignature> newest_signature; // the card's signature on the last statement
+        std::optional<CardSignature> final_signature;  // present once the tape was finished
     };
 
     enum class ChainStatus
@@ -227,10 +215,8 @@ namespace tapir::security
         WrongTape,             // a statement names another tape or another tape start
         BrokenLink,            // a statement does not continue from the one before it
         BadOrder,              // generation numbers do not increase
-        MissingSession,        // statements exist but the newest session's record does not
-        SessionMismatch,       // the newest session's record does not belong to the last statement
-        BadSessionCertificate, // the issuer card did not certify the newest session
-        BadStatementSignature, // the newest session key did not sign the last statement
+        MissingSignature,      // statements exist but the signature on the newest does not
+        BadStatementSignature, // the issuer card did not sign the last statement
         BadSignatureOrder,     // the card's signature numbers are not in the order of events
         BadFinal,              // the closing signature
     };

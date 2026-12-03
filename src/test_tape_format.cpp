@@ -349,12 +349,11 @@ static void test_tape()
     // ·· tape start, session 1 ··
     std::puts("-- header blocks: written, read back, verified");
     const TapeGenesis genesis = StartTape(issuer);
-    WriteSession s1 = BeginWriteSession(issuer, genesis.uuid, genesis.keys.tape_pub, GenesisHash(genesis));
-    const SessionHeader header1 = MakeHeader(genesis, s1, 1, bf);
+    WriteSession s1 = BeginWriteSession(issuer, genesis, GenesisHash(genesis), 1, bf);
+    const SessionHeader header1 = MakeHeader(genesis, s1);
     CHECK(VerifyHeader(header1) == HeaderStatus::Ok);
-    // The signed fields: uuid, generation, tape file, blocking factor and two hashes; the label is added once.
-    CHECK(HeaderMessage(genesis.uuid, 1, 1, bf, EncapsulationHash(s1.record), GenesisHash(genesis)).size() ==
-          16 + 8 + 4 + 4 + 32 + 32);
+    // The tape file and the blocking factor come from the session: they were fixed by the start signature.
+    CHECK(header1.data_tape_file == 1 && header1.block_factor == bf);
 
     const std::vector<std::byte> tar1 = pattern(2 * P + 1234, 3); // two full frames and a partial one
     const DataFile file1 = write_data_file(header1, s1, tar1);
@@ -365,13 +364,12 @@ static void test_tape()
     // The header in a large block: usually one block is enough.
     {
         SessionHeader big = header1;
-        big.block_factor = 2048; // 1 MiB blocks (encoding only: the signature is for factor 20)
+        big.block_factor = 2048; // 1 MiB blocks (encoding only: the start signature is for factor 20)
         const auto encoded = EncodeHeader(big);
         CHECK(encoded.size() == BlockBytes(2048));
         CHECK(all_zero(std::span(encoded).subspan(*HeaderLength(encoded))));
-        CHECK(VerifyHeader(big) == HeaderStatus::BadSignature);
+        CHECK(VerifyHeader(big) == HeaderStatus::BadSessionStart);
     }
-    CHECK_THROWS(MakeHeader(genesis, s1, 1, 0));
 
     // A reader starts with block 0 alone and learns how much more to read.
     std::vector<std::byte> head_bytes;
@@ -396,11 +394,9 @@ static void test_tape()
         CHECK(read1->genesis.keys.tape_pub.p384 == genesis.keys.tape_pub.p384);
         CHECK(read1->genesis.signature == genesis.signature);
         CHECK(read1->session.generation == 1 && read1->session.prev == s1.record.prev);
-        CHECK(read1->session.signer_pub == s1.record.signer_pub);
-        CHECK(read1->session.certificate == s1.record.certificate);
+        CHECK(read1->session.start_signature == s1.record.start_signature);
         CHECK(read1->session.C == s1.record.C && read1->session.E == s1.record.E);
         CHECK(read1->data_tape_file == 1 && read1->block_factor == bf);
-        CHECK(read1->signature == header1.signature);
         CHECK(VerifyHeader(*read1) == HeaderStatus::Ok);
         // Encoding is deterministic: the same header gives the same blocks.
         CHECK(EncodeHeader(*read1) == head_bytes);
@@ -420,28 +416,28 @@ static void test_tape()
         CHECK(!GenesisFromJson(other_scheme)); // a scheme this build does not know
     }
 
-    // Each signature in the header protects its own part.
+    // The start signature covers every field of the header; the tape-start signature covers the rest.
     std::puts("-- header blocks: tampering and damage");
     {
         SessionHeader h = header1;
         h.data_tape_file = 3;
-        CHECK(VerifyHeader(h) == HeaderStatus::BadSignature);
+        CHECK(VerifyHeader(h) == HeaderStatus::BadSessionStart);
         h = header1;
         h.block_factor = 40;
-        CHECK(VerifyHeader(h) == HeaderStatus::BadSignature);
+        CHECK(VerifyHeader(h) == HeaderStatus::BadSessionStart);
         h = header1;
         std::copy(genesis.keys.wraps[0].E.begin(), genesis.keys.wraps[0].E.end(),
                   h.session.E.begin()); // another valid point: the session would derive other keys
-        CHECK(VerifyHeader(h) == HeaderStatus::BadSignature);
+        CHECK(VerifyHeader(h) == HeaderStatus::BadSessionStart);
         h = header1;
         h.session.C[5] ^= std::byte{0x01};
-        CHECK(VerifyHeader(h) == HeaderStatus::BadSignature);
+        CHECK(VerifyHeader(h) == HeaderStatus::BadSessionStart);
         h = header1;
         h.session.prev[0] ^= std::byte{0x01};
-        CHECK(VerifyHeader(h) == HeaderStatus::BadSessionCertificate);
+        CHECK(VerifyHeader(h) == HeaderStatus::BadSessionStart);
         h = header1;
         h.session.generation = 2;
-        CHECK(VerifyHeader(h) == HeaderStatus::BadSessionCertificate);
+        CHECK(VerifyHeader(h) == HeaderStatus::BadSessionStart);
         h = header1;
         h.genesis.keys.wraps[1].sealed[9] ^= std::byte{0x01};
         CHECK(VerifyHeader(h) == HeaderStatus::BadGenesis);
@@ -478,29 +474,27 @@ static void test_tape()
     // ·· statements and the chain ··
     std::puts("-- chain: one signature on the newest statement covers the tape");
     const Statement st1 = make_statement(genesis, s1, header1, file1, 1796212800);
-    const std::vector<std::byte> sig1 = SignStatement(s1, StatementHash(st1));
+    const CardSignature sig1 = EndWriteSession(issuer, s1, StatementHash(st1));
 
     TapeChain chain; // as the manifest after session 1 would hold it
     chain.genesis = genesis;
     CHECK(VerifyChain(chain).status == ChainStatus::Ok); // a freshly started tape
     chain.statements = {st1};
-    CHECK(VerifyChain(chain).status == ChainStatus::MissingSession);
-    chain.newest = s1.record;
+    CHECK(VerifyChain(chain).status == ChainStatus::MissingSignature);
     chain.newest_signature = sig1;
     CHECK(VerifyChain(chain).status == ChainStatus::Ok);
 
     // Session 2 continues from statement 1.
-    WriteSession s2 = BeginWriteSession(issuer, genesis.uuid, genesis.keys.tape_pub, StatementHash(st1));
-    const SessionHeader header2 = MakeHeader(genesis, s2, 3, bf);
+    WriteSession s2 = BeginWriteSession(issuer, genesis, StatementHash(st1), 3, bf);
+    const SessionHeader header2 = MakeHeader(genesis, s2);
     const std::vector<std::byte> tar2 = pattern(P, 4); // exactly one full frame
     const DataFile file2 = write_data_file(header2, s2, tar2);
     CHECK(file2.blocks.size() == file2.header_blocks + 1);
     const Statement st2 = make_statement(genesis, s2, header2, file2, 1796299200);
-    const std::vector<std::byte> sig2 = SignStatement(s2, StatementHash(st2));
+    const CardSignature sig2 = EndWriteSession(issuer, s2, StatementHash(st2));
 
     TapeChain chain2 = chain; // the manifest after session 2
     chain2.statements = {st1, st2};
-    chain2.newest = s2.record;
     chain2.newest_signature = sig2;
     CHECK(VerifyChain(chain2).status == ChainStatus::Ok);
     CHECK(static_cast<bool>(VerifyChain(chain2)));
@@ -528,25 +522,28 @@ static void test_tape()
         c = chain2;
         c.statements[1].entries_hash[0] ^= std::byte{0x01};
         CHECK(verdict(c).status == ChainStatus::BadStatementSignature);
-        // The newest session cut off: the old manifest's signature material no longer matches.
+        // The newest session cut off but its signature kept: that is no signature on statement 1.
         c = chain2;
-        c.newest = s1.record;
-        c.newest_signature = sig1;
-        CHECK(verdict(c).status == ChainStatus::SessionMismatch && verdict(c).statement == 1);
+        c.statements = {st1};
+        CHECK(verdict(c).status == ChainStatus::BadStatementSignature && verdict(c).statement == 0);
+        // Session 1's signature under two statements, or no signature at all.
         c = chain2;
         c.newest_signature = sig1;
+        CHECK(verdict(c).status == ChainStatus::BadStatementSignature && verdict(c).statement == 1);
+        c = chain2;
+        c.newest_signature.reset();
+        CHECK(verdict(c).status == ChainStatus::MissingSignature);
+        // The card's other signatures do not pass as a statement signature.
+        c = chain2;
+        c.newest_signature = s2.record.start_signature;
         CHECK(verdict(c).status == ChainStatus::BadStatementSignature);
         c = chain2;
-        c.newest.reset();
-        CHECK(verdict(c).status == ChainStatus::MissingSession);
-        // The statement names another encapsulation than the session used.
+        c.newest_signature = genesis.signature;
+        CHECK(verdict(c).status == ChainStatus::BadStatementSignature);
+        // The statement names another session number than the card signed for.
         c = chain2;
-        c.newest->C[0] ^= std::byte{0x01};
-        CHECK(verdict(c).status == ChainStatus::SessionMismatch);
-        // A session key the card never certified.
-        c = chain2;
-        c.newest->signer_pub[0] ^= std::byte{0x01};
-        CHECK(verdict(c).status == ChainStatus::BadSessionCertificate);
+        c.statements[1].generation = 7;
+        CHECK(verdict(c).status == ChainStatus::BadStatementSignature);
         // A statement of another tape, or built on another tape start.
         c = chain2;
         c.statements[0].uuid[0] ^= std::byte{0x01};
@@ -573,7 +570,7 @@ static void test_tape()
         c.final_signature = final_sig;      // ... presented as the finished tape
         CHECK(VerifyChain(c).status == ChainStatus::BadFinal);
         c = chain2;
-        c.final_signature = s2.record.certificate; // some other signature of the card
+        c.final_signature = sig2; // some other signature of the card
         CHECK(VerifyChain(c).status == ChainStatus::BadFinal);
     }
 

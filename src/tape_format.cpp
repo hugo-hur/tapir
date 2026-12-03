@@ -33,11 +33,9 @@ namespace tapir::security
                 {"genesis", GenesisJson(h.genesis)},
                 {"session",
                  {{"prev", ToHex(h.session.prev)},
-                  {"signer_pub", ToBase64(h.session.signer_pub)},
-                  {"certificate", SignatureJson(h.session.certificate)},
+                  {"start_signature", SignatureJson(h.session.start_signature)},
                   {"C", ToBase64(h.session.C)},
                   {"E", ToBase64(h.session.E)}}},
-                {"signature", ToBase64(h.signature)},
             };
         }
 
@@ -205,35 +203,18 @@ namespace tapir::security
 
     // ── header blocks ────────────────────────────────────────────────────────────
 
-    Hash EncapsulationHash(const SessionRecord &session) { return Sha256OfParts({session.C, session.E}); }
-
-    std::vector<std::byte> HeaderMessage(const TapeUuid &uuid, std::uint64_t generation, std::uint32_t data_tape_file,
-                                         std::uint32_t block_factor, const Hash &encapsulation_hash,
-                                         const Hash &genesis_hash)
-    {
-        // No label here: SignHeader and VerifyHeaderSignature put "tapir/v2/header" in front.
-        ByteWriter w;
-        w.Bytes(uuid).U64(generation).U32(data_tape_file).U32(block_factor);
-        w.Bytes(encapsulation_hash).Bytes(genesis_hash);
-        return w.Take();
-    }
-
-    SessionHeader MakeHeader(const TapeGenesis &genesis, const WriteSession &session, std::uint32_t data_tape_file,
-                             std::uint32_t block_factor)
+    SessionHeader MakeHeader(const TapeGenesis &genesis, const WriteSession &session)
     {
         if (session.uuid != genesis.uuid)
             throw std::invalid_argument("MakeHeader: the session belongs to another tape");
-        if (block_factor == 0)
+        if (session.block_factor == 0)
             throw std::invalid_argument("MakeHeader: the blocking factor must not be zero");
 
         SessionHeader header;
         header.genesis = genesis;
         header.session = session.record;
-        header.data_tape_file = data_tape_file;
-        header.block_factor = block_factor;
-        header.signature =
-            SignHeader(session, HeaderMessage(genesis.uuid, session.record.generation, data_tape_file, block_factor,
-                                              EncapsulationHash(session.record), GenesisHash(genesis)));
+        header.data_tape_file = session.data_tape_file;
+        header.block_factor = session.block_factor;
         return header;
     }
 
@@ -288,11 +269,9 @@ namespace tapir::security
 
         const Fields s = f.Object("session");
         s.Hex("prev", h.session.prev);
-        s.Base64("signer_pub", h.session.signer_pub);
-        h.session.certificate = SignatureFromJson(s.Object("certificate"));
+        h.session.start_signature = SignatureFromJson(s.Object("start_signature"));
         s.Base64("C", h.session.C);
         s.Base64("E", h.session.E);
-        h.signature = f.Base64Var("signature", kMaxCardSignature);
 
         if (!ok || h.block_factor == 0 || h.session.generation == 0)
             return std::nullopt;
@@ -303,13 +282,8 @@ namespace tapir::security
     {
         if (!VerifyGenesis(header.genesis))
             return HeaderStatus::BadGenesis;
-        if (!VerifySessionRecord(header.genesis.issuer, header.genesis.uuid, header.session))
-            return HeaderStatus::BadSessionCertificate;
-        const auto message =
-            HeaderMessage(header.genesis.uuid, header.session.generation, header.data_tape_file, header.block_factor,
-                          EncapsulationHash(header.session), GenesisHash(header.genesis));
-        if (!VerifyHeaderSignature(header.session, message, header.signature))
-            return HeaderStatus::BadSignature;
+        if (!VerifySessionStart(header.genesis, header.session, header.data_tape_file, header.block_factor))
+            return HeaderStatus::BadSessionStart;
         return HeaderStatus::Ok;
     }
 
@@ -372,20 +346,15 @@ namespace tapir::security
         {
             const std::size_t i = chain.statements.size() - 1;
             const Statement &last = chain.statements[i];
-            if (!chain.newest)
-                return ChainResult{ChainStatus::MissingSession, i};
-            const SessionRecord &session = *chain.newest;
-            if (session.generation != last.generation || session.prev != last.prev ||
-                EncapsulationHash(session) != last.encapsulation_hash)
-                return ChainResult{ChainStatus::SessionMismatch, i};
-            if (!VerifySessionRecord(chain.genesis.issuer, uuid, session))
-                return ChainResult{ChainStatus::BadSessionCertificate, i};
-            if (!VerifyStatementSignature(session, tip, chain.newest_signature))
+            if (!chain.newest_signature)
+                return ChainResult{ChainStatus::MissingSignature, i};
+            const CardSignature &signature = *chain.newest_signature;
+            if (!VerifyStatementSignature(chain.genesis.issuer, uuid, last.generation, tip, signature))
                 return ChainResult{ChainStatus::BadStatementSignature, i};
-            // The card numbers its signatures; a session certified "before" its own tape start is a lie.
-            if (session.certificate.number <= last_number)
+            // The card numbers its signatures; a statement signed "before" its own tape start is a lie.
+            if (signature.number <= last_number)
                 return ChainResult{ChainStatus::BadSignatureOrder, i};
-            last_number = session.certificate.number;
+            last_number = signature.number;
         }
 
         if (chain.final_signature)

@@ -5,18 +5,19 @@
 //
 // This is the "drop box": a writer that holds only the provider's issuer card
 // adds files to a tape it cannot read. One run is one write session. It adds
-// one data file and one manifest, uses one signature of the card, and leaves
-// nothing behind: every key of the session lives in this object and is wiped
-// with it.
+// one data file and one manifest, uses two signatures of the card (the
+// session's start and its statement), and leaves nothing behind: every key of
+// the session lives in this object and is wiped with it. There is no signing
+// key among them.
 //
 // The steps, in the order a caller makes them:
 //
 //   EncryptedAppend run(manifest_json, card);   read and verify the tape's history
 //   run.CheckNames(names);                      refuse names that already exist (no signature spent)
-//   run.Begin(data_tape_file, block_factor);    the card certifies the session
+//   run.Begin(data_tape_file, block_factor);    the card signs the session's start
 //   run.WriteDataFile(fd, fill);                header blocks, then the tar stream as encrypted frames
 //   run.AddMember(...) for every file           (from the tar helper's callback, during WriteDataFile)
-//   json = run.Finish(manifest_tape_file, now); file list, name tags, statement, new manifest
+//   json = run.Finish(manifest_tape_file, now); file list, name tags, statement (signed by the card), new manifest
 //
 // Nothing here knows about a tape drive. WriteDataFile takes a file descriptor
 // that is already positioned, so the caller decides whether that is the drive
@@ -75,7 +76,9 @@ namespace tapir
         // name that already exists is then replaced by the new file.
         void CheckNames(const std::vector<std::string> &names);
 
-        // Start the session: uses ONE signature of the card.
+        // Start the session: uses ONE signature of the card. A run that stops
+        // after this and before Finish leaves a session the card abandons when
+        // the next one starts.
         void Begin(std::uint32_t data_tape_file, std::uint32_t block_factor);
         std::uint64_t generation() const;
 

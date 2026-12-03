@@ -12,8 +12,8 @@
 //     tape start      the genesis record: issuer key, tape public key, wraps
 //     group 1 … n     per session: its statement, its encapsulation (C, E), its
 //                     name tags and deleted tags, and its encrypted file list
-//     newest          the newest session's certificate and its signature on the
-//                     newest statement, which covers everything before it
+//     newest          the issuer card's signature on the newest statement,
+//                     which covers everything before it
 //     final           the issuer card's closing signature, once the tape is finished
 //
 // What is readable without any key: how many sessions there are, how many
@@ -108,30 +108,35 @@ namespace tapir::security
     {
         TapeGenesis genesis;
         std::vector<SessionGroup> groups; // oldest first; empty right after tape start
-        // Signature material of the newest session only (see TapeChain).
-        std::array<std::byte, kSlhDsaPublicSize> newest_signer_pub{};
-        CardSignature newest_certificate;
-        std::vector<std::byte> newest_signature;
+        // The issuer card's signature on the newest group's statement (see
+        // TapeChain). Meaningless while there are no groups.
+        CardSignature newest_signature;
         std::optional<CardSignature> final_signature;
     };
 
     // Fill in a group from a finished session: its statement gets the hashes of
     // the tags and the file list, and the group gets the session's encapsulation.
-    // `statement` must already carry the block count, root and claimed time.
+    // `statement` must already carry the block count, root, tape-start hash and
+    // claimed time; the tape file number and blocking factor come from the session.
     SessionGroup MakeGroup(const WriteSession &session, Statement statement, std::uint32_t manifest_tape_file,
                            std::vector<NameTag> name_tags, std::vector<NameTag> deleted_tags,
                            std::span<const std::byte> entries);
 
+    // Throws std::invalid_argument unless `group` is this session's and continues
+    // from `previous`. Call it before the card signs the statement, so that a
+    // signature is not spent on a group that cannot be appended.
+    void CheckAppend(const EncryptedManifest &previous, const WriteSession &session, const SessionGroup &group);
+
     // The manifest that follows `previous` after one more session: every earlier
-    // group copied unchanged, the new group added, and the newest-session
-    // material replaced by this session's certificate and its signature on the
-    // new statement. Uses the session key once.
+    // group copied unchanged, the new group added, and the newest signature
+    // replaced by `statement_signature`, the card's signature on the new
+    // statement (EndWriteSession). Checks as CheckAppend does.
     EncryptedManifest AppendSession(const EncryptedManifest &previous, const WriteSession &session,
-                                    SessionGroup group);
+                                    SessionGroup group, CardSignature statement_signature);
 
     // The session record of a group in the form OpenSession() takes, for deriving
-    // the keys of that session. It carries no signer key or certificate: the
-    // manifest keeps those for the newest session only (see ChainOf).
+    // the keys of that session. It carries no start signature: that one lives
+    // in the header of the session's data file.
     SessionRecord SessionRecordOf(const SessionGroup &group);
 
     // The manifest's history in the form VerifyChain() checks.

@@ -25,7 +25,7 @@ namespace tapir::security
     namespace
     {
         constexpr std::string_view kSoftPrefix = "soft:";
-        constexpr int kStateVersion = 1;
+        constexpr int kStateVersion = 2; // 2: a tape also records its open session and newest statement
         constexpr const char *kWarning =
             "DEVELOPMENT ONLY: this file is a software stand-in for a smart card and holds its secret keys in plain text";
 
@@ -136,9 +136,14 @@ namespace tapir::security
             {
                 return Saved([&] { return card_.NewTape(tape_keys_hash); });
             }
-            SessionGrant BeginSession(const TapeUuid &uuid, const Hash &session_key_hash, const Hash &prev) override
+            SessionGrant BeginSession(const TapeUuid &uuid, const Hash &prev, const Hash &fields_hash) override
             {
-                return Saved([&] { return card_.BeginSession(uuid, session_key_hash, prev); });
+                return Saved([&] { return card_.BeginSession(uuid, prev, fields_hash); });
+            }
+            CardSignature EndSession(const TapeUuid &uuid, std::uint64_t generation,
+                                     const Hash &statement_hash) override
+            {
+                return Saved([&] { return card_.EndSession(uuid, generation, statement_hash); });
             }
             CardSignature Finish(const TapeUuid &uuid, const Hash &final_hash) override
             {
@@ -272,7 +277,12 @@ namespace tapir::security
         for (const TapeUuid &uuid : tape_order_)
         {
             const TapeState &t = tapes_.at(uuid);
-            tapes.push_back({{"uuid", UuidToString(uuid)}, {"sessions", t.sessions}, {"finished", t.finished}});
+            tapes.push_back({{"uuid", UuidToString(uuid)},
+                             {"sessions", t.sessions},
+                             {"finished", t.finished},
+                             {"open", t.open},
+                             {"newest", ToHex(t.newest)},
+                             {"before", ToHex(t.before)}});
         }
         return json{
             {"tapir_soft_card", kStateVersion},
@@ -346,7 +356,15 @@ namespace tapir::security
                     ok = false;
                     break;
                 }
-                card.tapes_.emplace(*uuid, TapeState{tf.Uint<std::uint64_t>("sessions"), finished->get<bool>()});
+                TapeState tape;
+                tape.sessions = tf.Uint<std::uint64_t>("sessions");
+                tape.finished = finished->get<bool>();
+                tape.open = tf.Uint<std::uint64_t>("open");
+                tf.Hex("newest", tape.newest);
+                tf.Hex("before", tape.before);
+                if (tape.open > tape.sessions)
+                    ok = false;
+                card.tapes_.emplace(*uuid, tape);
                 card.tape_order_.push_back(*uuid);
             }
 

@@ -253,7 +253,7 @@ namespace tapir::mk
             std::fprintf(stderr, "mktapir: the issuer card has %u signature(s) left\n", left);
             if (left < 32)
                 std::fprintf(stderr, "mktapir: WARNING: the card's signing key is nearly used up; "
-                                     "each tape start, append and finish needs one signature\n");
+                                     "a tape start and a finish need one signature each, an append two\n");
         }
     } // namespace
 

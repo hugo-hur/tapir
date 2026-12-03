@@ -33,10 +33,8 @@ namespace tapir
             case ChainStatus::WrongTape: return "a session belongs to another tape";
             case ChainStatus::BrokenLink: return "a session does not continue from the one before it";
             case ChainStatus::BadOrder: return "the session numbers do not increase";
-            case ChainStatus::MissingSession: return "the newest session's certificate is missing";
-            case ChainStatus::SessionMismatch: return "the newest session's certificate belongs to another session";
-            case ChainStatus::BadSessionCertificate: return "the issuer card did not certify the newest session";
-            case ChainStatus::BadStatementSignature: return "the newest session's signature does not verify";
+            case ChainStatus::MissingSignature: return "the signature on the newest session is missing";
+            case ChainStatus::BadStatementSignature: return "the issuer card did not sign the newest session";
             case ChainStatus::BadSignatureOrder: return "the card's signature numbers are out of order";
             case ChainStatus::BadFinal: return "the closing signature does not verify";
             }
@@ -170,7 +168,7 @@ namespace tapir
                                                    : StatementHash(manifest_.groups.back().statement);
         try
         {
-            session_.emplace(BeginWriteSession(card_, manifest_.genesis.uuid, manifest_.genesis.keys.tape_pub, prev));
+            session_.emplace(BeginWriteSession(card_, manifest_.genesis, prev, data_tape_file, block_factor));
         }
         catch (const CardError &e)
         {
@@ -215,7 +213,7 @@ namespace tapir
 
         try
         {
-            const SessionHeader header = MakeHeader(manifest_.genesis, *session_, data_tape_file_, block_factor_);
+            const SessionHeader header = MakeHeader(manifest_.genesis, *session_);
             EncryptedFileWriter writer(header, *session_, sink);
 
             ArchiveWritePtr out(archive_write_new());
@@ -306,10 +304,22 @@ namespace tapir
 
         SessionGroup group = MakeGroup(session, statement, manifest_tape_file, std::move(added), std::move(deleted),
                                        EntriesToBytes(entries));
-        manifest_ = AppendSession(manifest_, session, std::move(group));
+        // The card signs the statement last, when nothing but the tape write can
+        // still go wrong: a signature is not spent on a group that does not fit.
+        CheckAppend(manifest_, session, group);
+        CardSignature signature;
+        try
+        {
+            signature = EndWriteSession(card_, session, StatementHash(group.statement));
+        }
+        catch (const CardError &e)
+        {
+            throw AppendError(std::string("the issuer card refused to sign the session's statement: ") + e.what());
+        }
+        manifest_ = AppendSession(manifest_, session, std::move(group), std::move(signature));
         live_ = LiveTags(manifest_);
         finished_ = true;
-        session_.reset(); // wipes the session's signing key and data, index and name keys
+        session_.reset(); // wipes the session's data, index and name keys
         return ManifestToJson(manifest_);
     }
 

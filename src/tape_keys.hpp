@@ -13,17 +13,18 @@
 //      result. From then on the writer can encrypt to this tape but never
 //      decrypt it.
 //
-//   2. A write session (BeginWriteSession). The writer makes a signing key for
-//      this session only, has the issuer card certify it, and encapsulates to
-//      the tape's public key to get the session's data and index keys. The
-//      session key signs the header block and the closing statement and is
-//      wiped with the session.
+//   2. A write session (BeginWriteSession, EndWriteSession). The writer
+//      encapsulates to the tape's public key to get the session's data and
+//      index keys, and the issuer card signs the session's start: its number,
+//      what it continues from, its tape file and its encapsulation. At the end
+//      the card signs the session's statement. The writer never holds a
+//      signing key.
 //
 //   3. Restore (UnwrapTapeKey, OpenSession). One opening card and its PIN open
 //      the tape's secret key; software then derives each session's keys.
 //
-// Everything a verifier needs is public: VerifyGenesis, VerifySessionRecord,
-// VerifyHeaderSignature, VerifyStatementSignature and VerifyFinal take only
+// Everything a verifier needs is public: VerifyGenesis, VerifySessionStart,
+// VerifyStatementSignature and VerifyFinal take only
 // records from the tape. The verifier decides separately whether it trusts the
 // issuer key, by looking up IssuerFingerprint() in the provider's published list.
 
@@ -102,42 +103,50 @@ namespace tapir::security
     struct SessionRecord
     {
         std::uint64_t generation = 0;
-        Hash prev{};                                             // hash of the statement it continues from
-        std::array<std::byte, kSlhDsaPublicSize> signer_pub{};   // s_pub
-        CardSignature certificate;                               // the card's signature on this session key
-        std::array<std::byte, kMlKemCiphertextSize> C{};         // encapsulation to the tape's public key,
-        std::array<std::byte, kP384PublicSize> E{};              //   ML-KEM part and P-384 part
+        Hash prev{};                                     // hash of the statement it continues from
+        CardSignature start_signature;                   // the card's signature on the session's start;
+                                                         //   empty where a record was rebuilt from a manifest
+        std::array<std::byte, kMlKemCiphertextSize> C{}; // encapsulation to the tape's public key,
+        std::array<std::byte, kP384PublicSize> E{};      //   ML-KEM part and P-384 part
     };
 
+    // SHA-256(C ‖ E) of a session's encapsulation, as start signatures and statements refer to it.
+    Hash EncapsulationHash(const SessionRecord &session);
+
     // A session in progress. Lives in the writer's memory only; the secrets are
-    // wiped when it is destroyed. Move-only.
+    // wiped when it is destroyed. Move-only. There is no signing key in it: the
+    // issuer card signs the session's start and its statement itself.
     struct WriteSession
     {
         TapeUuid uuid{};
         SessionRecord record;
-        SecureBytes<kSlhDsaSecretSize> signer_secret; // s_sec
-        SecureBytes<kKeySize> data_key;               // encrypts the data file's blocks
-        SecureBytes<kKeySize> index_key;              // encrypts the file list in the manifest
-        SecureBytes<kKeySize> name_key;               // keys the name tags; from the card
+        std::uint32_t data_tape_file = 0;  // fixed by the start signature
+        std::uint32_t block_factor = 0;    //   likewise
+        SecureBytes<kKeySize> data_key;    // encrypts the data file's blocks
+        SecureBytes<kKeySize> index_key;   // encrypts the file list in the manifest
+        SecureBytes<kKeySize> name_key;    // keys the name tags; from the card
     };
 
-    // Uses one signature of the issuer card. Verifies the certificate before
-    // returning; throws CryptoError if it does not check out.
-    WriteSession BeginWriteSession(IssuerCard &issuer, const TapeUuid &uuid, const HybridPublicKey &tape_pub,
-                                   const Hash &prev);
+    // Start a session that will be tape file `data_tape_file`, continuing from
+    // `prev`. Uses one signature of the issuer card. Verifies that signature
+    // before returning; throws CryptoError if it does not check out. CardError
+    // passes through (WrongPrevious, SupplyExhausted, ...).
+    WriteSession BeginWriteSession(IssuerCard &issuer, const TapeGenesis &genesis, const Hash &prev,
+                                   std::uint32_t data_tape_file, std::uint32_t block_factor);
 
-    // Signatures made with the session key (SLH-DSA-SHA2-256s, about 30 KB each).
-    std::vector<std::byte> SignHeader(const WriteSession &session, std::span<const std::byte> header);
-    std::vector<std::byte> SignStatement(const WriteSession &session, const Hash &statement_hash);
+    // End it: the card signs the statement's hash. Uses one more signature.
+    // Verified before returning, as above.
+    CardSignature EndWriteSession(IssuerCard &issuer, const WriteSession &session, const Hash &statement_hash);
 
-    // The card's certificate on a session: that this issuer vouched for this
-    // session key, as session `generation` of tape `uuid`, continuing from `prev`.
-    [[nodiscard]] bool VerifySessionRecord(const IssuerPublicKey &issuer, const TapeUuid &uuid,
-                                           const SessionRecord &record);
-    [[nodiscard]] bool VerifyHeaderSignature(const SessionRecord &record, std::span<const std::byte> header,
-                                             std::span<const std::byte> signature);
-    [[nodiscard]] bool VerifyStatementSignature(const SessionRecord &record, const Hash &statement_hash,
-                                                std::span<const std::byte> signature);
+    // The card's signature on a session's start: that this issuer started session
+    // `generation` of this tape, continuing from `prev`, as this tape file, with
+    // this blocking factor and this encapsulation.
+    [[nodiscard]] bool VerifySessionStart(const TapeGenesis &genesis, const SessionRecord &record,
+                                          std::uint32_t data_tape_file, std::uint32_t block_factor);
+    // The card's signature on a session's statement.
+    [[nodiscard]] bool VerifyStatementSignature(const IssuerPublicKey &issuer, const TapeUuid &uuid,
+                                                std::uint64_t generation, const Hash &statement_hash,
+                                                const CardSignature &signature);
 
     // The issuer card's signature that closed the tape.
     [[nodiscard]] bool VerifyFinal(const IssuerPublicKey &issuer, const TapeUuid &uuid, const Hash &final_hash,

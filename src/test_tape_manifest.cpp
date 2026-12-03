@@ -192,7 +192,7 @@ static void test_tape()
 
     // ·· run 1: adds /a, /dir and /dir/b ··
     const std::string list1 = R"({"files":["/a","/dir/b"],"dirs":["/dir"]})";
-    WriteSession s1 = BeginWriteSession(issuer, uuid, m0.genesis.keys.tape_pub, GenesisHash(m0.genesis));
+    WriteSession s1 = BeginWriteSession(issuer, m0.genesis, GenesisHash(m0.genesis), 1, 256);
     const NameTag tag_a = MakeNameTag(s1.name_key.span(), NameKind::File, "/a");
     const NameTag tag_dir = MakeNameTag(s1.name_key.span(), NameKind::Directory, "/dir");
     const NameTag tag_b = MakeNameTag(s1.name_key.span(), NameKind::File, "/dir/b");
@@ -202,7 +202,9 @@ static void test_tape()
     CHECK(g1.statement.uuid == uuid && g1.statement.generation == 1 && g1.statement.prev == s1.record.prev);
     CHECK(g1.statement.entries_hash == Sha256Of(g1.entries_ct));
     CHECK(g1.statement.encapsulation_hash == EncapsulationHash(s1.record));
-    const EncryptedManifest m1 = AppendSession(m0, s1, g1);
+    CHECK(g1.statement.data_tape_file == 1 && g1.statement.block_factor == 256); // from the session
+    CheckAppend(m0, s1, g1); // before the card is asked to sign
+    const EncryptedManifest m1 = AppendSession(m0, s1, g1, EndWriteSession(issuer, s1, StatementHash(g1.statement)));
     CHECK(VerifyManifest(m1).status == ManifestStatus::Ok);
     CHECK(static_cast<bool>(VerifyManifest(m1)));
     CHECK(LiveTags(m1) == (std::set<NameTag>{tag_a, tag_dir, tag_b}));
@@ -219,8 +221,8 @@ static void test_tape()
 
     // It deletes /a, replaces /dir/b (delete and create in one session) and adds /c.
     const std::string list2 = R"({"files":["/dir/b","/c"],"deleted":["/a"]})";
-    WriteSession s2 = BeginWriteSession(issuer, uuid, read1->genesis.keys.tape_pub,
-                                        StatementHash(read1->groups.back().statement));
+    WriteSession s2 =
+        BeginWriteSession(issuer, read1->genesis, StatementHash(read1->groups.back().statement), 3, 256);
     // The card hands out the same name key for every session of a tape, so the
     // new run computes the same tags and can tell what already exists.
     CHECK(MakeNameTag(s2.name_key.span(), NameKind::File, "/a") == tag_a);
@@ -230,7 +232,8 @@ static void test_tape()
     const NameTag tag_c = MakeNameTag(s2.name_key.span(), NameKind::File, "/c");
     SessionGroup g2 = MakeGroup(s2, data_file_facts(read1->genesis, 3, 1796299200), 4, {tag_b, tag_c}, {tag_a, tag_b},
                                 text_bytes(list2));
-    const EncryptedManifest m2 = AppendSession(*read1, s2, g2);
+    const CardSignature sig2 = EndWriteSession(issuer, s2, StatementHash(g2.statement));
+    const EncryptedManifest m2 = AppendSession(*read1, s2, g2, sig2);
     CHECK(VerifyManifest(m2).status == ManifestStatus::Ok);
     CHECK(m2.groups.size() == 2);
     // The first session's group went through untouched.
@@ -238,13 +241,15 @@ static void test_tape()
     CHECK(LiveTags(m2) == (std::set<NameTag>{tag_dir, tag_b, tag_c}));
 
     // A session can only be appended where it belongs.
-    CHECK_THROWS(AppendSession(m0, s2, g2)); // it continues from session 1, not from the tape start
-    CHECK_THROWS(AppendSession(m2, s2, g2)); // nor from itself
-    CHECK_THROWS(AppendSession(*read1, s1, g2)); // a group made by another session
+    CHECK_THROWS(AppendSession(m0, s2, g2, sig2)); // it continues from session 1, not from the tape start
+    CHECK_THROWS(AppendSession(m2, s2, g2, sig2)); // nor from itself
+    CHECK_THROWS(AppendSession(*read1, s1, g2, sig2)); // a group made by another session
+    CHECK_THROWS(CheckAppend(m0, s2, g2)); // the same answers before a signature is spent
+    CHECK_THROWS(CheckAppend(*read1, s1, g2));
     {
         SessionGroup wrong = g2;
         wrong.statement.uuid[0] ^= std::byte{0x01};
-        CHECK_THROWS(AppendSession(*read1, s2, wrong));
+        CHECK_THROWS(AppendSession(*read1, s2, wrong, sig2));
     }
 
     // ·· what a verifier catches ··
@@ -282,18 +287,19 @@ static void test_tape()
         t = m2;
         t.groups[1].statement.claimed_time += 3600;
         CHECK(VerifyManifest(t).chain.status == ChainStatus::BadStatementSignature);
-        // The newest session cut off, keeping the newer signature material, and the other way round.
+        // The newest session cut off, keeping the newer signature, and the other way round.
         t = m2;
         t.groups.pop_back();
-        // The certificate left behind is for session 2 and does not fit statement 1.
+        // The signature left behind is on statement 2 and does not fit statement 1.
         CHECK(VerifyManifest(t).status == ManifestStatus::BadChain &&
-              VerifyManifest(t).chain.status == ChainStatus::BadSessionCertificate);
+              VerifyManifest(t).chain.status == ChainStatus::BadStatementSignature);
         t = m2;
         t.newest_signature = m1.newest_signature;
         CHECK(VerifyManifest(t).chain.status == ChainStatus::BadStatementSignature);
+        // The session's start signature is not a signature on its statement.
         t = m2;
-        t.newest_signer_pub = m1.newest_signer_pub;
-        CHECK(VerifyManifest(t).chain.status == ChainStatus::BadSessionCertificate);
+        t.newest_signature = s2.record.start_signature;
+        CHECK(VerifyManifest(t).chain.status == ChainStatus::BadStatementSignature);
         // An honest older manifest still verifies on its own: that is what a rollback shows.
         CHECK(VerifyManifest(m1).status == ManifestStatus::Ok);
     }
@@ -302,7 +308,7 @@ static void test_tape()
     EncryptedManifest finished = m2;
     finished.final_signature = issuer.Finish(uuid, StatementHash(m2.groups.back().statement));
     CHECK(VerifyManifest(finished).status == ManifestStatus::Ok);
-    CHECK_THROWS(AppendSession(finished, s2, g2));
+    CHECK_THROWS(AppendSession(finished, s2, g2, sig2));
     {
         EncryptedManifest t = m1;
         t.final_signature = finished.final_signature; // the closing signature moved to an earlier state
@@ -343,11 +349,11 @@ static void test_tape()
         moved.replace(outer, uuid_text.size(), other_text);
         CHECK(!ManifestFromJson(moved));
 
-        // Groups without the newest session's material are not a manifest.
+        // Groups without the signature on the newest statement are not a manifest.
         std::string no_newest = json1;
-        const auto key_at = no_newest.find("\"newest\"");
+        const auto key_at = no_newest.find("\"newest_signature\"");
         CHECK(key_at != std::string::npos);
-        no_newest.replace(key_at, 8, "\"newesT\"");
+        no_newest.replace(key_at, 18, "\"newest_signaturE\"");
         CHECK(!ManifestFromJson(no_newest));
 
         // A character changed anywhere in the text never yields a manifest that verifies.

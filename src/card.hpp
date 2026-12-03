@@ -6,7 +6,7 @@
 // The design splits a service provider from its client:
 //
 //   * The provider's ISSUER CARD sits in a reader on the writer. It can start
-//     tapes, certify write sessions and close tapes by signing, and it holds the
+//     tapes, start and end write sessions and close tapes by signing, and it holds the
 //     client's list of public keys. It cannot decrypt anything.
 //   * The client's OPENING CARDS each hold a hybrid key pair made inside the card.
 //     One of them is needed to restore a tape; none is needed to write one.
@@ -64,6 +64,8 @@ namespace tapir::security
         SupplyExhausted,    // issuer card: the signing key has no signatures left
         UnknownTape,        // issuer card: it never started a tape with this UUID
         TapeFinished,       // issuer card: the tape was closed with Finish
+        WrongPrevious,      // issuer card: not a continuation of a statement this card signed
+        NoOpenSession,      // issuer card: EndSession for a session that is not the open one
         UnwrapLimitReached, // opening card: its lifetime number of unwraps is used up
         InvalidArgument,    // e.g. a P-384 point that is not on the curve
     };
@@ -163,10 +165,19 @@ namespace tapir::security
     std::vector<std::byte> GenesisMessage(const TapeUuid &uuid, const Hash &key_list_hash,
                                           const Hash &tape_keys_hash);
 
-    // One write session: "tapir/v2/session-key" ‖ uuid ‖ generation ‖ H(s_pub) ‖ prev.
+    // What a session fixes before its first block is written:
+    // SHA-256("tapir/v2/session-fields" ‖ data_tape_file ‖ block_factor ‖ H(C ‖ E) ‖ H(genesis)).
+    Hash SessionFieldsHash(std::uint32_t data_tape_file, std::uint32_t block_factor,
+                           const Hash &encapsulation_hash, const Hash &genesis_hash);
+
+    // Start of a write session: "tapir/v2/session-start" ‖ uuid ‖ generation ‖ prev ‖ fields hash.
     // `prev` is the hash of the statement this session continues from.
-    std::vector<std::byte> SessionCertMessage(const TapeUuid &uuid, std::uint64_t generation,
-                                              const Hash &session_key_hash, const Hash &prev);
+    std::vector<std::byte> SessionStartMessage(const TapeUuid &uuid, std::uint64_t generation, const Hash &prev,
+                                               const Hash &fields_hash);
+
+    // End of a write session: "tapir/v2/statement" ‖ uuid ‖ generation ‖ hash of its statement.
+    std::vector<std::byte> StatementMessage(const TapeUuid &uuid, std::uint64_t generation,
+                                            const Hash &statement_hash);
 
     // Tape closed: "tapir/v2/final" ‖ uuid ‖ hash of the last statement.
     std::vector<std::byte> FinalMessage(const TapeUuid &uuid, const Hash &final_hash);
@@ -183,15 +194,18 @@ namespace tapir::security
         // The client's opening-card public keys, as loaded by the provider. The
         // card stores them as they are; it does not need to know their suites.
         virtual std::vector<OpeningKey> KeyList() = 0;
-        // Signatures the key can still make. Each NewTape, BeginSession and Finish uses one.
+        // Signatures the key can still make. Each NewTape, BeginSession, EndSession
+        // and Finish uses one, so a tape with N sessions costs 2N + 2.
         virtual std::uint32_t Remaining() = 0;
 
         // The card's own record of every tape it started.
         struct LedgerEntry
         {
             TapeUuid uuid{};
-            std::uint64_t sessions = 0; // sessions certified so far
+            std::uint64_t sessions = 0; // sessions started so far, abandoned ones included
             bool finished = false;
+            bool session_open = false;  // started and not yet ended
+            Hash newest{};              // what the next session must continue from
         };
         virtual std::vector<LedgerEntry> Ledger() = 0;
 
@@ -210,21 +224,32 @@ namespace tapir::security
         };
         virtual NewTapeResult NewTape(const Hash &tape_keys_hash) = 0;
 
-        // Certify the signing key of one write session. The card numbers the
-        // sessions of each tape itself (the first is 1) and never certifies the
-        // same number twice, so two competing continuations of a tape cannot both
-        // verify. Also returns the tape's name-tag key,
-        // HMAC(card secret, "tapir/v2/name" ‖ uuid), for the writer's memory only.
+        // Start one write session: the card signs SessionStartMessage. It numbers
+        // the sessions of each tape itself (the first is 1) and never gives out the
+        // same number twice. `prev` must be what the card holds as the tape's
+        // newest: the tape start, or the last statement it signed. One step back is
+        // allowed: the statement before that one, for a run whose manifest never
+        // reached the tape; the card then forgets the statement it signed last.
+        // Anything else is WrongPrevious. A session that was started and never
+        // ended is abandoned by the next BeginSession; its number is not reused.
+        // Also returns the tape's name-tag key, for the writer's memory only.
         struct SessionGrant
         {
             std::uint64_t generation = 0;
-            CardSignature certificate; // over SessionCertMessage(...)
+            CardSignature start_signature; // over SessionStartMessage(...)
             SecureBytes<kKeySize> name_key;
         };
-        virtual SessionGrant BeginSession(const TapeUuid &uuid, const Hash &session_key_hash,
-                                          const Hash &prev) = 0;
+        virtual SessionGrant BeginSession(const TapeUuid &uuid, const Hash &prev, const Hash &fields_hash) = 0;
+
+        // End the open session: the card signs StatementMessage and from then on
+        // holds `statement_hash` as the tape's newest. Once per session;
+        // NoOpenSession if `generation` is not the session that is open.
+        virtual CardSignature EndSession(const TapeUuid &uuid, std::uint64_t generation,
+                                         const Hash &statement_hash) = 0;
 
         // Close a tape for good: signs FinalMessage and refuses further sessions.
+        // `final_hash` must be the tape's newest (or one step back, as for
+        // BeginSession). An open session is abandoned.
         virtual CardSignature Finish(const TapeUuid &uuid, const Hash &final_hash) = 0;
 
         // ·· administration: only after Login ··
@@ -305,7 +330,8 @@ namespace tapir::security
         std::vector<LedgerEntry> Ledger() override;
         SecureBytes<kKeySize> NameKey(const TapeUuid &uuid) override;
         NewTapeResult NewTape(const Hash &tape_keys_hash) override;
-        SessionGrant BeginSession(const TapeUuid &uuid, const Hash &session_key_hash, const Hash &prev) override;
+        SessionGrant BeginSession(const TapeUuid &uuid, const Hash &prev, const Hash &fields_hash) override;
+        CardSignature EndSession(const TapeUuid &uuid, std::uint64_t generation, const Hash &statement_hash) override;
         CardSignature Finish(const TapeUuid &uuid, const Hash &final_hash) override;
 
         void Login(std::string_view admin_pin) override;
@@ -326,9 +352,15 @@ namespace tapir::security
         };
         struct TapeState
         {
-            std::uint64_t sessions = 0;
+            std::uint64_t sessions = 0; // the last session number given out
             bool finished = false;
+            std::uint64_t open = 0;     // number of the session in progress, 0 if none
+            Hash newest{};              // tape start, or the last statement signed
+            Hash before{};              // what `newest` replaced: the one step back
         };
+
+        // True if a session or the closing may continue from `hash`.
+        static bool Continues(const TapeState &tape, const Hash &hash);
 
         const Keys &RequireKeys() const;
         TapeState &RequireOpenTape(const TapeUuid &uuid);

@@ -75,6 +75,8 @@ static bool same_key(const SecureBytes<kKeySize> &a, const SecureBytes<kKeySize>
 
 // An issuer card as the provider would hand it to the writer: keys generated,
 // the client's key list loaded, logged out again.
+static constexpr std::uint32_t kBf = 128; // blocking factor of the test sessions
+
 static SoftIssuerCard make_issuer(std::span<const OpeningKey> key_list, std::uint32_t supply)
 {
     SoftIssuerCard card(kAdminPin, supply);
@@ -107,10 +109,18 @@ static void test_signed_message_layout()
     CHECK(genesis.back() == std::byte{0xc3});
 
     // The session number is 8 bytes, big-endian, right after the UUID.
-    const auto cert = SessionCertMessage(uuid, 0x0102030405060708ull, h1, h2);
-    const std::size_t at = std::string_view("tapir/v2/session-key").size() + 1 + 16;
-    CHECK(cert.size() == at + 8 + 32 + 32);
-    CHECK(cert[at] == std::byte{0x01} && cert[at + 7] == std::byte{0x08});
+    const auto start = SessionStartMessage(uuid, 0x0102030405060708ull, h1, h2);
+    const std::size_t at = std::string_view("tapir/v2/session-start").size() + 1 + 16;
+    CHECK(start.size() == at + 8 + 32 + 32);
+    CHECK(start[at] == std::byte{0x01} && start[at + 7] == std::byte{0x08});
+    CHECK(start[at + 8] == std::byte{0xb2} && start.back() == std::byte{0xc3}); // prev, then the fields hash
+    const auto statement = StatementMessage(uuid, 0x0102030405060708ull, h1);
+    CHECK(statement.size() == std::string_view("tapir/v2/statement").size() + 1 + 16 + 8 + 32);
+    // Every field of a session's start changes the fields hash.
+    const Hash fields = SessionFieldsHash(1, 128, h1, h2);
+    CHECK(fields != SessionFieldsHash(2, 128, h1, h2) && fields != SessionFieldsHash(1, 129, h1, h2));
+    CHECK(fields != SessionFieldsHash(1, 128, h2, h2) && fields != SessionFieldsHash(1, 128, h1, h1));
+    CHECK(fields != SessionFieldsHash(128, 1, h1, h2));
 
     CHECK(FinalMessage(uuid, h1).size() == std::string_view("tapir/v2/final").size() + 1 + 16 + 32);
     CHECK(GenesisMessage(uuid, h1, h2) != GenesisMessage(uuid, h2, h1));
@@ -313,65 +323,95 @@ static void test_tape_life(std::vector<SoftOpeningCard> &cards, std::span<const 
     }
 
     // ·· session 1 ··
-    std::puts("-- sessions: certified by the card, signed by the session key");
+    std::puts("-- sessions: the card signs the start and the statement; the writer holds no signing key");
     const Hash prev1 = GenesisHash(genesis);
-    WriteSession s1 = BeginWriteSession(issuer, genesis.uuid, genesis.keys.tape_pub, prev1);
+    WriteSession s1 = BeginWriteSession(issuer, genesis, prev1, 1, kBf);
     CHECK(s1.record.generation == 1);
     CHECK(s1.record.prev == prev1);
-    CHECK(s1.record.certificate.number == 1);
+    CHECK(s1.record.start_signature.number == 1);
+    CHECK(s1.data_tape_file == 1 && s1.block_factor == kBf);
     CHECK(issuer.Remaining() == 14);
-    CHECK(VerifySessionRecord(issuer_key, genesis.uuid, s1.record));
+    CHECK(VerifySessionStart(genesis, s1.record, 1, kBf));
     CHECK(!same_key(s1.data_key, s1.index_key));
     CHECK(!same_key(s1.data_key, s1.name_key));
+    {
+        const auto ledger = issuer.Ledger();
+        CHECK(ledger[0].sessions == 1 && ledger[0].session_open && ledger[0].newest == prev1);
+    }
+    CHECK_THROWS(BeginWriteSession(issuer, genesis, prev1, 1, 0)); // no blocking factor: nothing is asked of the card
+    CHECK(issuer.Remaining() == 14);
 
-    // The writer encrypts a block and signs the header and the statement.
+    // The writer encrypts a block.
     const auto block = AsBytes("one tape block of file data");
     const std::array<std::byte, kGcmNonceSize> nonce{};
     std::vector<std::byte> sealed_block(block.size() + kGcmTagSize);
     AesGcmSeal(s1.data_key.span(), nonce, {}, block, sealed_block);
 
-    const auto header = AsBytes("header block of data file 1");
-    const Hash statement1 = hash_of("statement of session 1");
-    const std::vector<std::byte> header_sig = SignHeader(s1, header);
-    const std::vector<std::byte> statement_sig = SignStatement(s1, statement1);
-    CHECK(header_sig.size() == kSlhDsaSignatureSize);
-    CHECK(VerifyHeaderSignature(s1.record, header, header_sig));
-    CHECK(VerifyStatementSignature(s1.record, statement1, statement_sig));
-    CHECK(!VerifyHeaderSignature(s1.record, AsBytes("header block of data file 2"), header_sig));
-    CHECK(!VerifyStatementSignature(s1.record, hash_of("another statement"), statement_sig));
-    // A header signature cannot pass as a statement signature, even over the same bytes.
-    CHECK(!VerifyHeaderSignature(s1.record, statement1, statement_sig));
-    CHECK(!VerifyStatementSignature(s1.record, statement1, header_sig));
-
-    // The certificate ties the session key to this tape, number and predecessor.
+    // The start signature ties the session to this tape, number, predecessor,
+    // tape file, blocking factor and encapsulation.
     {
-        TapeUuid other_uuid = genesis.uuid;
-        other_uuid[15] ^= std::byte{0x01};
-        CHECK(!VerifySessionRecord(issuer_key, other_uuid, s1.record));
+        TapeGenesis other = genesis;
+        other.uuid[15] ^= std::byte{0x01};
+        CHECK(!VerifySessionStart(other, s1.record, 1, kBf));
+        other = genesis;
+        other.key_list_hash[0] ^= std::byte{0x01}; // another tape start under the same UUID
+        CHECK(!VerifySessionStart(other, s1.record, 1, kBf));
+        CHECK(!VerifySessionStart(genesis, s1.record, 2, kBf));     // another tape file
+        CHECK(!VerifySessionStart(genesis, s1.record, 1, kBf + 1)); // another blocking factor
         SessionRecord r = s1.record;
         r.generation = 2;
-        CHECK(!VerifySessionRecord(issuer_key, genesis.uuid, r));
+        CHECK(!VerifySessionStart(genesis, r, 1, kBf));
         r = s1.record;
         r.prev[0] ^= std::byte{0x01};
-        CHECK(!VerifySessionRecord(issuer_key, genesis.uuid, r));
+        CHECK(!VerifySessionStart(genesis, r, 1, kBf));
         r = s1.record;
-        r.signer_pub[0] ^= std::byte{0x01}; // someone else's session key
-        CHECK(!VerifySessionRecord(issuer_key, genesis.uuid, r));
+        r.C[0] ^= std::byte{0x01}; // another encapsulation, so other keys
+        CHECK(!VerifySessionStart(genesis, r, 1, kBf));
         r = s1.record;
-        r.certificate.number = 0; // the genesis signature's number
-        CHECK(!VerifySessionRecord(issuer_key, genesis.uuid, r));
-        // The genesis signature is not a session certificate and the other way round.
+        r.E[1] ^= std::byte{0x01};
+        CHECK(!VerifySessionStart(genesis, r, 1, kBf));
         r = s1.record;
-        r.certificate = genesis.signature;
-        CHECK(!VerifySessionRecord(issuer_key, genesis.uuid, r));
+        r.start_signature.number = 0; // the genesis signature's number
+        CHECK(!VerifySessionStart(genesis, r, 1, kBf));
+        // The genesis signature is not a start signature.
+        r = s1.record;
+        r.start_signature = genesis.signature;
+        CHECK(!VerifySessionStart(genesis, r, 1, kBf));
+    }
+
+    // The card signs the statement at the end, once, and only for the open session.
+    const Hash statement1 = hash_of("statement of session 1");
+    CHECK_CARD_ERROR(issuer.EndSession(genesis.uuid, 2, statement1), CardStatus::NoOpenSession);
+    CHECK_CARD_ERROR(issuer.EndSession(genesis.uuid, 0, statement1), CardStatus::NoOpenSession);
+    CHECK(issuer.Remaining() == 14);
+    const CardSignature statement_sig = EndWriteSession(issuer, s1, statement1);
+    CHECK(statement_sig.number == 2 && issuer.Remaining() == 13);
+    CHECK(VerifyStatementSignature(issuer_key, genesis.uuid, 1, statement1, statement_sig));
+    CHECK(!VerifyStatementSignature(issuer_key, genesis.uuid, 1, hash_of("another statement"), statement_sig));
+    CHECK(!VerifyStatementSignature(issuer_key, genesis.uuid, 2, statement1, statement_sig));
+    // A start signature cannot pass as a statement signature, nor the other way round.
+    CHECK(!VerifyStatementSignature(issuer_key, genesis.uuid, 1, statement1, s1.record.start_signature));
+    {
+        SessionRecord r = s1.record;
+        r.start_signature = statement_sig;
+        CHECK(!VerifySessionStart(genesis, r, 1, kBf));
+    }
+    CHECK_CARD_ERROR(issuer.EndSession(genesis.uuid, 1, statement1), CardStatus::NoOpenSession);
+    CHECK_CARD_ERROR(EndWriteSession(issuer, s1, statement1), CardStatus::NoOpenSession);
+    CHECK(issuer.Remaining() == 13);
+    {
+        const auto ledger = issuer.Ledger();
+        CHECK(ledger[0].sessions == 1 && !ledger[0].session_open && ledger[0].newest == statement1);
     }
 
     // ·· session 2 ··
-    WriteSession s2 = BeginWriteSession(issuer, genesis.uuid, genesis.keys.tape_pub, statement1);
+    // The card knows the tape's newest statement and starts nothing that does not continue from it.
+    CHECK_CARD_ERROR(BeginWriteSession(issuer, genesis, hash_of("made up"), 2, kBf), CardStatus::WrongPrevious);
+    CHECK(issuer.Remaining() == 13 && issuer.Ledger()[0].sessions == 1); // a refusal costs nothing
+    WriteSession s2 = BeginWriteSession(issuer, genesis, statement1, 2, kBf);
     CHECK(s2.record.generation == 2);
-    CHECK(s2.record.certificate.number == 2);
-    CHECK(VerifySessionRecord(issuer_key, genesis.uuid, s2.record));
-    CHECK(s2.record.signer_pub != s1.record.signer_pub); // a new signing key every session
+    CHECK(s2.record.start_signature.number == 3);
+    CHECK(VerifySessionStart(genesis, s2.record, 2, kBf));
     CHECK(s2.record.C != s1.record.C);
     CHECK(!same_key(s2.data_key, s1.data_key));
     CHECK(!same_key(s2.index_key, s1.index_key));
@@ -385,29 +425,53 @@ static void test_tape_life(std::vector<SoftOpeningCard> &cards, std::span<const 
         stranger[0] ^= std::byte{0x01};
         CHECK_CARD_ERROR(issuer.NameKey(stranger), CardStatus::UnknownTape);
     }
-    // Session 1's key did not sign for session 2.
-    CHECK(!VerifyHeaderSignature(s2.record, header, header_sig));
+    // Session 1's start signature is not session 2's.
+    {
+        SessionRecord r = s2.record;
+        r.start_signature = s1.record.start_signature;
+        CHECK(!VerifySessionStart(genesis, r, 2, kBf));
+    }
 
+    // ·· a run that stops before its statement ··
+    std::puts("-- sessions: an abandoned run, and one step back when a manifest never reached the tape");
+    // Session 2 never ends. The next run continues from the same statement under a new number.
+    WriteSession s3 = BeginWriteSession(issuer, genesis, statement1, 2, kBf);
+    CHECK(s3.record.generation == 3 && s3.record.start_signature.number == 4);
+    CHECK_CARD_ERROR(EndWriteSession(issuer, s2, hash_of("too late")), CardStatus::NoOpenSession);
+    const Hash statement3 = hash_of("statement of session 3");
+    CHECK(EndWriteSession(issuer, s3, statement3).number == 5);
+
+    // Session 3's statement was signed but its manifest was lost: the tape still
+    // ends at statement 1. The card allows that one step back, once.
+    WriteSession s4 = BeginWriteSession(issuer, genesis, statement1, 2, kBf);
+    CHECK(s4.record.generation == 4 && s4.record.start_signature.number == 6);
+    CHECK(issuer.Ledger()[0].newest == statement1 && issuer.Ledger()[0].session_open);
+    // Having gone back, the card has forgotten statement 3, and it never goes back two steps.
+    CHECK_CARD_ERROR(BeginWriteSession(issuer, genesis, statement3, 2, kBf), CardStatus::WrongPrevious);
+    CHECK_CARD_ERROR(BeginWriteSession(issuer, genesis, prev1, 2, kBf), CardStatus::WrongPrevious);
+    const Hash statement4 = hash_of("statement of session 4");
+    CHECK(EndWriteSession(issuer, s4, statement4).number == 7);
     {
         const auto ledger = issuer.Ledger();
-        CHECK(ledger.size() == 1 && ledger[0].uuid == genesis.uuid && ledger[0].sessions == 2 &&
-              !ledger[0].finished);
+        CHECK(ledger.size() == 1 && ledger[0].uuid == genesis.uuid && ledger[0].sessions == 4 &&
+              !ledger[0].finished && !ledger[0].session_open && ledger[0].newest == statement4);
     }
 
     // ·· finish ··
-    const Hash statement2 = hash_of("statement of session 2");
-    const CardSignature final_sig = issuer.Finish(genesis.uuid, statement2);
-    CHECK(final_sig.number == 3);
-    CHECK(issuer.Remaining() == 12);
-    CHECK(VerifyFinal(issuer_key, genesis.uuid, statement2, final_sig));
+    CHECK_CARD_ERROR(issuer.Finish(genesis.uuid, hash_of("not the newest")), CardStatus::WrongPrevious);
+    CHECK(issuer.Remaining() == 8 && !issuer.Ledger()[0].finished);
+    const CardSignature final_sig = issuer.Finish(genesis.uuid, statement4);
+    CHECK(final_sig.number == 8);
+    CHECK(issuer.Remaining() == 7);
+    CHECK(VerifyFinal(issuer_key, genesis.uuid, statement4, final_sig));
     CHECK(!VerifyFinal(issuer_key, genesis.uuid, statement1, final_sig));
-    CHECK(!VerifyFinal(issuer_key, genesis.uuid, statement2, s2.record.certificate));
-    CHECK_CARD_ERROR(issuer.BeginSession(genesis.uuid, hash_of("k"), statement2), CardStatus::TapeFinished);
-    CHECK_CARD_ERROR(BeginWriteSession(issuer, genesis.uuid, genesis.keys.tape_pub, statement2),
-                     CardStatus::TapeFinished);
-    CHECK_CARD_ERROR(issuer.Finish(genesis.uuid, statement2), CardStatus::TapeFinished);
-    CHECK(issuer.Remaining() == 12); // refusals cost nothing
-    CHECK(issuer.Ledger()[0].finished && issuer.Ledger()[0].sessions == 2);
+    CHECK(!VerifyFinal(issuer_key, genesis.uuid, statement4, statement_sig));
+    CHECK_CARD_ERROR(issuer.BeginSession(genesis.uuid, statement4, hash_of("k")), CardStatus::TapeFinished);
+    CHECK_CARD_ERROR(BeginWriteSession(issuer, genesis, statement4, 3, kBf), CardStatus::TapeFinished);
+    CHECK_CARD_ERROR(issuer.EndSession(genesis.uuid, 4, statement4), CardStatus::TapeFinished);
+    CHECK_CARD_ERROR(issuer.Finish(genesis.uuid, statement4), CardStatus::TapeFinished);
+    CHECK(issuer.Remaining() == 7); // refusals cost nothing
+    CHECK(issuer.Ledger()[0].finished && issuer.Ledger()[0].sessions == 4);
 
     // ·· a second tape on the same card ··
     std::puts("-- a second tape: its own UUID, key pair and name key; the key list cannot be replaced");
@@ -423,12 +487,15 @@ static void test_tape_life(std::vector<SoftOpeningCard> &cards, std::span<const 
     CHECK(genesis2.keys.wraps.size() == key_list.size());
     CHECK(genesis2.key_list_hash == genesis.key_list_hash); // the same clients as the first tape
     CHECK(HybridPublicHash(genesis2.keys.tape_pub) != HybridPublicHash(genesis.keys.tape_pub));
-    CHECK(genesis2.signature.number == 4);
-    WriteSession t2s1 = BeginWriteSession(issuer, genesis2.uuid, genesis2.keys.tape_pub, GenesisHash(genesis2));
+    CHECK(genesis2.signature.number == 9);
+    // The first tape's newest statement means nothing on the second.
+    CHECK_CARD_ERROR(BeginWriteSession(issuer, genesis2, statement4, 1, kBf), CardStatus::WrongPrevious);
+    WriteSession t2s1 = BeginWriteSession(issuer, genesis2, GenesisHash(genesis2), 1, kBf);
     CHECK(t2s1.record.generation == 1); // sessions are numbered per tape
     CHECK(!same_key(t2s1.name_key, s1.name_key));
     // A session of tape 2 does not verify as a session of tape 1.
-    CHECK(!VerifySessionRecord(issuer_key, genesis.uuid, t2s1.record));
+    CHECK(VerifySessionStart(genesis2, t2s1.record, 1, kBf));
+    CHECK(!VerifySessionStart(genesis, t2s1.record, 1, kBf));
     CHECK(issuer.Ledger().size() == 2 && issuer.Ledger()[1].uuid == genesis2.uuid);
 
     // A changed set of opening cards means another issuer card, with its own key.
@@ -439,9 +506,13 @@ static void test_tape_life(std::vector<SoftOpeningCard> &cards, std::span<const 
     CHECK(genesis3.keys.wraps.size() == 2);
     CHECK(genesis3.key_list_hash == KeyListHash(new_list) && genesis3.key_list_hash != genesis.key_list_hash);
     CHECK(genesis3.issuer != issuer_key && genesis3.signature.number == 0); // its own key, its own numbering
-    WriteSession t3s1 = BeginWriteSession(issuer_b, genesis3.uuid, genesis3.keys.tape_pub, GenesisHash(genesis3));
-    CHECK(VerifySessionRecord(issuer_b.PublicKey(), genesis3.uuid, t3s1.record));
-    CHECK(!VerifySessionRecord(issuer_key, genesis3.uuid, t3s1.record));
+    WriteSession t3s1 = BeginWriteSession(issuer_b, genesis3, GenesisHash(genesis3), 1, kBf);
+    CHECK(VerifySessionStart(genesis3, t3s1.record, 1, kBf));
+    {
+        TapeGenesis under_other_card = genesis3;
+        under_other_card.issuer = issuer_key;
+        CHECK(!VerifySessionStart(under_other_card, t3s1.record, 1, kBf));
+    }
 
     // ·· restore ··
     std::puts("-- restore: any one opening card and its PIN open the tape");
@@ -683,35 +754,44 @@ static void test_foreign_wraps(std::vector<SoftOpeningCard> &cards, std::span<co
 static void test_issuer_supply(std::span<const OpeningKey> key_list)
 {
     std::puts("-- issuer card: the signature supply runs out and nothing else changes");
-    SoftIssuerCard issuer = make_issuer(key_list, 2);
-    CHECK(issuer.Remaining() == 2);
+    SoftIssuerCard issuer = make_issuer(key_list, 3);
+    CHECK(issuer.Remaining() == 3);
     const TapeGenesis genesis = StartTape(issuer);
-    CHECK(issuer.Remaining() == 1);
-    WriteSession s1 = BeginWriteSession(issuer, genesis.uuid, genesis.keys.tape_pub, GenesisHash(genesis));
+    const Hash start = GenesisHash(genesis);
+    CHECK(issuer.Remaining() == 2);
+    WriteSession s1 = BeginWriteSession(issuer, genesis, start, 1, kBf);
     CHECK(s1.record.generation == 1);
+    CHECK(issuer.Remaining() == 1);
+
+    // A session is only started while a second signature is left to end it. So
+    // the open session cannot be pushed aside by one that could never finish.
+    const Hash any = hash_of("x");
+    CHECK_CARD_ERROR(issuer.BeginSession(genesis.uuid, start, any), CardStatus::SupplyExhausted);
+    CHECK_CARD_ERROR(BeginWriteSession(issuer, genesis, start, 1, kBf), CardStatus::SupplyExhausted);
+    CHECK(issuer.Remaining() == 1 && issuer.Ledger()[0].session_open && issuer.Ledger()[0].sessions == 1);
+    const CardSignature statement_sig = EndWriteSession(issuer, s1, any);
     CHECK(issuer.Remaining() == 0);
 
-    const Hash any = hash_of("x");
     CHECK_CARD_ERROR(issuer.BeginSession(genesis.uuid, any, any), CardStatus::SupplyExhausted);
-    CHECK_CARD_ERROR(BeginWriteSession(issuer, genesis.uuid, genesis.keys.tape_pub, any),
-                     CardStatus::SupplyExhausted);
     CHECK_CARD_ERROR(issuer.Finish(genesis.uuid, any), CardStatus::SupplyExhausted);
     CHECK_CARD_ERROR(issuer.NewTape(any), CardStatus::SupplyExhausted);
     CHECK_CARD_ERROR(StartTape(issuer), CardStatus::SupplyExhausted);
 
     // No session was counted, no tape appeared and the tape was not closed by the failed calls.
     const auto ledger = issuer.Ledger();
-    CHECK(ledger.size() == 1 && ledger[0].sessions == 1 && !ledger[0].finished);
+    CHECK(ledger.size() == 1 && ledger[0].sessions == 1 && !ledger[0].finished && ledger[0].newest == any);
     CHECK(issuer.Remaining() == 0);
 
     // What it did sign still verifies, and another card's key does not accept it.
     CHECK(VerifyGenesis(genesis));
-    CHECK(VerifySessionRecord(issuer.PublicKey(), genesis.uuid, s1.record));
+    CHECK(VerifySessionStart(genesis, s1.record, 1, kBf));
+    CHECK(VerifyStatementSignature(issuer.PublicKey(), genesis.uuid, 1, any, statement_sig));
     SoftIssuerCard stranger = make_issuer(key_list, 1);
-    CHECK(!VerifySessionRecord(stranger.PublicKey(), genesis.uuid, s1.record));
     TapeGenesis forged = genesis;
     forged.issuer = stranger.PublicKey();
     CHECK(!VerifyGenesis(forged));
+    CHECK(!VerifySessionStart(forged, s1.record, 1, kBf));
+    CHECK(!VerifyStatementSignature(stranger.PublicKey(), genesis.uuid, 1, any, statement_sig));
 }
 
 static void test_opening_card_rules()

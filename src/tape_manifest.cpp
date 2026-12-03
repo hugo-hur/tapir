@@ -20,7 +20,6 @@ namespace tapir::security
         // Upper bounds for what a manifest may claim; the JSON text itself is the real limit.
         constexpr std::size_t kMaxGroups = 1u << 20;
         constexpr std::size_t kMaxTagsPerGroup = 1u << 24;
-        constexpr std::size_t kMaxSessionSignature = 64u * 1024;
         constexpr std::size_t kEntriesOverhead = kGcmNonceSize + kGcmTagSize;
 
         std::vector<std::byte> EntriesAad(const TapeUuid &uuid, std::uint64_t generation)
@@ -207,6 +206,8 @@ namespace tapir::security
         statement.uuid = session.uuid;
         statement.generation = session.record.generation;
         statement.prev = session.record.prev;
+        statement.data_tape_file = session.data_tape_file; // as fixed by the card's start signature
+        statement.block_factor = session.block_factor;
         statement.encapsulation_hash = EncapsulationHash(session.record);
         statement.entries_hash = Sha256Of(group.entries_ct);
         statement.tags_hash = TagsHash(group.name_tags, group.deleted_tags);
@@ -214,7 +215,7 @@ namespace tapir::security
         return group;
     }
 
-    EncryptedManifest AppendSession(const EncryptedManifest &previous, const WriteSession &session, SessionGroup group)
+    void CheckAppend(const EncryptedManifest &previous, const WriteSession &session, const SessionGroup &group)
     {
         if (previous.final_signature)
             throw std::invalid_argument("AppendSession: the tape has been finished");
@@ -225,13 +226,16 @@ namespace tapir::security
             throw std::invalid_argument("AppendSession: the group was not made by this session");
         if (s.prev != TipOf(previous))
             throw std::invalid_argument("AppendSession: the session does not continue from this manifest");
+    }
 
+    EncryptedManifest AppendSession(const EncryptedManifest &previous, const WriteSession &session,
+                                    SessionGroup group, CardSignature statement_signature)
+    {
+        CheckAppend(previous, session, group);
         EncryptedManifest next;
         next.genesis = previous.genesis;
         next.groups = previous.groups; // copied unchanged: appending never rewrites an earlier session
-        next.newest_signer_pub = session.record.signer_pub;
-        next.newest_certificate = session.record.certificate;
-        next.newest_signature = SignStatement(session, StatementHash(s));
+        next.newest_signature = std::move(statement_signature);
         next.groups.push_back(std::move(group));
         return next;
     }
@@ -254,13 +258,7 @@ namespace tapir::security
         for (const SessionGroup &group : manifest.groups)
             chain.statements.push_back(group.statement);
         if (!manifest.groups.empty())
-        {
-            SessionRecord newest = SessionRecordOf(manifest.groups.back());
-            newest.signer_pub = manifest.newest_signer_pub;
-            newest.certificate = manifest.newest_certificate;
-            chain.newest = std::move(newest);
             chain.newest_signature = manifest.newest_signature;
-        }
         chain.final_signature = manifest.final_signature;
         return chain;
     }
@@ -314,9 +312,7 @@ namespace tapir::security
             {"groups", std::move(groups)},
         };
         if (!manifest.groups.empty())
-            root["newest"] = {{"signer_pub", ToBase64(manifest.newest_signer_pub)},
-                              {"certificate", SignatureJson(manifest.newest_certificate)},
-                              {"signature", ToBase64(manifest.newest_signature)}};
+            root["newest_signature"] = SignatureJson(manifest.newest_signature);
         if (manifest.final_signature)
             root["final"] = SignatureJson(*manifest.final_signature);
         return root.dump();
@@ -349,12 +345,7 @@ namespace tapir::security
             m.groups.push_back(GroupFromJson(item, m.genesis.uuid, genesis_hash, ok));
 
         if (!m.groups.empty())
-        {
-            const Fields newest = f.Object("newest");
-            newest.Base64("signer_pub", m.newest_signer_pub);
-            m.newest_certificate = SignatureFromJson(newest.Object("certificate"));
-            m.newest_signature = newest.Base64Var("signature", kMaxSessionSignature);
-        }
+            m.newest_signature = SignatureFromJson(f.Object("newest_signature"));
         if (root.contains("final"))
             m.final_signature = SignatureFromJson(f.Object("final"));
 

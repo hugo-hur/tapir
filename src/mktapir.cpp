@@ -597,7 +597,7 @@ static void usage(const char *argv0)
                  "      Start an encrypted tape for the opening cards in the issuer card's key\n"
                  "      list. Data given here becomes the tape's first session.\n"
                  "  %s append <tape-device> --card <card> [<file.tar>] [-T <filelist>] [--replace] ...\n"
-                 "      Add files as one session: one data file, one manifest, one signature of\n"
+                 "      Add files as one session: one data file, one manifest, two signatures of\n"
                  "      the issuer card. A file whose name is already on the tape stops the run\n"
                  "      before anything is written, unless --replace is given.\n"
                  "  %s finish <tape-device> --card <card>\n"

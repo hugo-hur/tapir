@@ -344,7 +344,7 @@ static void test_runs()
 
     const std::uint32_t supply_before = issuer.Remaining();
     const std::string json1 = run_with_files(json0, issuer, paths1, "tapefile.1", 1, 1796212800);
-    CHECK(issuer.Remaining() == supply_before - 1); // one run costs exactly one card signature
+    CHECK(issuer.Remaining() == supply_before - 2); // one run costs two card signatures: start and statement
 
     const auto m1 = ManifestFromJson(json1);
     CHECK(m1 && VerifyManifest(*m1).status == ManifestStatus::Ok);
@@ -577,6 +577,50 @@ static void test_runs()
         mixed.Logout();
         CHECK_REFUSED(StartEncryptedTape(mixed), "cannot wrap to");
         CHECK(mixed.Remaining() == 4 && mixed.Ledger().empty());
+    }
+
+    // ·· a run that stops halfway, and a manifest that never reached the tape ··
+    std::puts("-- a stopped run and a lost manifest: the next run carries on");
+    {
+        SoftIssuerCard card2(kAdminPin, 16);
+        card2.Login(kAdminPin);
+        card2.GenerateKeys();
+        card2.LoadKeyList(key_list);
+        card2.Logout();
+        const std::string t0 = StartEncryptedTape(card2);
+        const std::string t1 = run_with_files(t0, card2, {"alpha.txt"}, "other.1", 1, 1796212800);
+
+        // A run gets its start signature and dies before the statement.
+        {
+            EncryptedAppend stopped(t1, card2);
+            stopped.Begin(3, kBlockFactor);
+            CHECK(stopped.generation() == 2);
+        }
+        CHECK(card2.Ledger()[0].session_open);
+        // The next run carries on from the same manifest, under a later number.
+        const std::string t2 = run_with_files(t1, card2, {"alpha.txt"}, "other.3", 3, 1796299200, /*check_names=*/false);
+        const auto m2b = ManifestFromJson(t2);
+        CHECK(m2b && VerifyManifest(*m2b).status == ManifestStatus::Ok && m2b->groups.size() == 2);
+        CHECK(m2b && m2b->groups[1].statement.generation == 3);
+
+        // That run's manifest is lost before it reaches the tape, so the tape still
+        // ends where t1 ended. The run is repeated from there: one step back.
+        const std::string t3 = run_with_files(t1, card2, {"alpha.txt"}, "other.3", 3, 1796385600, /*check_names=*/false);
+        const auto m3b = ManifestFromJson(t3);
+        CHECK(m3b && VerifyManifest(*m3b).status == ManifestStatus::Ok && m3b->groups.size() == 2);
+        CHECK(m3b && m3b->groups[1].statement.generation == 4);
+        // The lost manifest is worthless from then on, and nothing goes back two steps.
+        CHECK_REFUSED(run_with_files(t2, card2, {"alpha.txt"}, "other.5", 5, 1796385600, false),
+                      "refused to start a session");
+        CHECK_REFUSED(run_with_files(t0, card2, {"alpha.txt"}, "other.5", 5, 1796385600, false),
+                      "refused to start a session");
+        // Closing the tape follows the same rule.
+        const std::uint32_t before = card2.Remaining();
+        CHECK_REFUSED(FinishEncryptedTape(t0, card2), "refused to finish");
+        CHECK_REFUSED(FinishEncryptedTape(t2, card2), "refused to finish");
+        CHECK(card2.Remaining() == before);
+        const auto closed = ManifestFromJson(FinishEncryptedTape(t3, card2));
+        CHECK(closed && closed->final_signature && VerifyManifest(*closed).status == ManifestStatus::Ok);
     }
 
     // ·· finish: nothing more can be added ··

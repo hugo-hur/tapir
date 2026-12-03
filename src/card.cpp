@@ -126,11 +126,28 @@ namespace tapir::security
         return w.Take();
     }
 
-    std::vector<std::byte> SessionCertMessage(const TapeUuid &uuid, std::uint64_t generation,
-                                              const Hash &session_key_hash, const Hash &prev)
+    Hash SessionFieldsHash(std::uint32_t data_tape_file, std::uint32_t block_factor, const Hash &encapsulation_hash,
+                           const Hash &genesis_hash)
     {
         ByteWriter w;
-        w.Label("tapir/v2/session-key").Bytes(uuid).U64(generation).Bytes(session_key_hash).Bytes(prev);
+        w.Label("tapir/v2/session-fields").U32(data_tape_file).U32(block_factor);
+        w.Bytes(encapsulation_hash).Bytes(genesis_hash);
+        return Sha256Of(w.View());
+    }
+
+    std::vector<std::byte> SessionStartMessage(const TapeUuid &uuid, std::uint64_t generation, const Hash &prev,
+                                               const Hash &fields_hash)
+    {
+        ByteWriter w;
+        w.Label("tapir/v2/session-start").Bytes(uuid).U64(generation).Bytes(prev).Bytes(fields_hash);
+        return w.Take();
+    }
+
+    std::vector<std::byte> StatementMessage(const TapeUuid &uuid, std::uint64_t generation,
+                                            const Hash &statement_hash)
+    {
+        ByteWriter w;
+        w.Label("tapir/v2/statement").Bytes(uuid).U64(generation).Bytes(statement_hash);
         return w.Take();
     }
 
@@ -232,7 +249,7 @@ namespace tapir::security
         for (const TapeUuid &uuid : tape_order_)
         {
             const TapeState &t = tapes_.at(uuid);
-            out.push_back(LedgerEntry{uuid, t.sessions, t.finished});
+            out.push_back(LedgerEntry{uuid, t.sessions, t.finished, t.open != 0, t.newest});
         }
         return out;
     }
@@ -258,30 +275,75 @@ namespace tapir::security
             uuid = RandomUuid();
 
         // Sign first: if the supply is used up, no tape may appear in the ledger.
-        CardSignature sig = Sign(GenesisMessage(uuid, KeyListHash(key_list_), tape_keys_hash));
-        tapes_.emplace(uuid, TapeState{});
+        const std::vector<std::byte> message = GenesisMessage(uuid, KeyListHash(key_list_), tape_keys_hash);
+        CardSignature sig = Sign(message);
+        // The first session continues from the tape start (GenesisHash in tape_keys.hpp).
+        TapeState tape;
+        tape.newest = tape.before = Sha256Of(message);
+        tapes_.emplace(uuid, tape);
         tape_order_.push_back(uuid);
         return NewTapeResult{uuid, std::move(sig)};
     }
 
-    IssuerCard::SessionGrant SoftIssuerCard::BeginSession(const TapeUuid &uuid, const Hash &session_key_hash,
-                                                          const Hash &prev)
+    bool SoftIssuerCard::Continues(const TapeState &tape, const Hash &hash)
+    {
+        // Both compared in full, whatever the first says: nothing here is secret,
+        // but a card should not grow habits that leak elsewhere.
+        const bool newest = ConstantTimeEqual(hash, tape.newest);
+        const bool before = ConstantTimeEqual(hash, tape.before);
+        return newest || before;
+    }
+
+    IssuerCard::SessionGrant SoftIssuerCard::BeginSession(const TapeUuid &uuid, const Hash &prev,
+                                                          const Hash &fields_hash)
     {
         RequireKeys();
         TapeState &tape = RequireOpenTape(uuid);
+        if (!Continues(tape, prev))
+            throw CardError(CardStatus::WrongPrevious,
+                            "issuer card: the session does not continue from a statement this card signed");
 
+        // A session needs a second signature to end. Starting one with the last
+        // signature would leave a session that can never be closed.
+        if (supply_ - next_number_ < 2)
+            throw CardError(CardStatus::SupplyExhausted,
+                            "issuer card: too few signatures left to start and end a session");
+
+        // Nothing changes until the signature exists: a refusal costs nothing.
         const std::uint64_t generation = tape.sessions + 1;
-        CardSignature cert = Sign(SessionCertMessage(uuid, generation, session_key_hash, prev));
-        tape.sessions = generation; // from now on this number is never certified again
+        CardSignature start = Sign(SessionStartMessage(uuid, generation, prev, fields_hash));
+        tape.sessions = generation; // from now on this number is never given out again
+        tape.open = generation;     // a session left open before this one is abandoned
+        tape.newest = prev;         // one step back: the statement signed last is forgotten
+        tape.before = prev;
 
-        return SessionGrant{generation, std::move(cert), NameKey(uuid)};
+        return SessionGrant{generation, std::move(start), NameKey(uuid)};
+    }
+
+    CardSignature SoftIssuerCard::EndSession(const TapeUuid &uuid, std::uint64_t generation,
+                                             const Hash &statement_hash)
+    {
+        TapeState &tape = RequireOpenTape(uuid);
+        if (generation == 0 || tape.open != generation)
+            throw CardError(CardStatus::NoOpenSession, "issuer card: that session is not open");
+
+        CardSignature sig = Sign(StatementMessage(uuid, generation, statement_hash));
+        tape.open = 0;
+        tape.before = tape.newest;
+        tape.newest = statement_hash;
+        return sig;
     }
 
     CardSignature SoftIssuerCard::Finish(const TapeUuid &uuid, const Hash &final_hash)
     {
         TapeState &tape = RequireOpenTape(uuid);
+        if (!Continues(tape, final_hash))
+            throw CardError(CardStatus::WrongPrevious,
+                            "issuer card: the tape is not being closed at a statement this card signed");
         CardSignature sig = Sign(FinalMessage(uuid, final_hash));
         tape.finished = true;
+        tape.open = 0;
+        tape.newest = tape.before = final_hash;
         return sig;
     }
 

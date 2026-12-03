@@ -53,19 +53,6 @@ namespace tapir::security
                                    DeriveKey(shared, "tapir/v2/index", ctx.View())};
         }
 
-        std::vector<std::byte> HeaderSignedBytes(std::span<const std::byte> header)
-        {
-            ByteWriter w(32 + header.size());
-            w.Label("tapir/v2/header").Bytes(header);
-            return w.Take();
-        }
-
-        std::vector<std::byte> StatementSignedBytes(const Hash &statement_hash)
-        {
-            ByteWriter w;
-            w.Label("tapir/v2/statement").Bytes(statement_hash);
-            return w.Take();
-        }
     } // namespace
 
     // ── tape start ───────────────────────────────────────────────────────────────
@@ -177,58 +164,65 @@ namespace tapir::security
 
     // ── a write session ──────────────────────────────────────────────────────────
 
-    WriteSession BeginWriteSession(IssuerCard &issuer, const TapeUuid &uuid, const HybridPublicKey &tape_pub,
-                                   const Hash &prev)
+    Hash EncapsulationHash(const SessionRecord &session) { return Sha256OfParts({session.C, session.E}); }
+
+    WriteSession BeginWriteSession(IssuerCard &issuer, const TapeGenesis &genesis, const Hash &prev,
+                                   std::uint32_t data_tape_file, std::uint32_t block_factor)
     {
+        if (block_factor == 0)
+            throw std::invalid_argument("BeginWriteSession: the blocking factor must not be zero");
         // Everything that can fail without the card comes first, so that a bad
         // tape key does not cost one of the card's signatures.
-        const IssuerPublicKey issuer_key = issuer.PublicKey();
-        SlhDsaKeyPair signer = SlhDsaGenerate();
-        const HybridEncapsulation enc = HybridEncaps(tape_pub);
+        const HybridEncapsulation enc = HybridEncaps(genesis.keys.tape_pub);
 
-        IssuerCard::SessionGrant grant = issuer.BeginSession(uuid, Sha256Of(signer.pub), prev);
-        SessionReadKeys keys = DeriveSessionKeys(enc.shared.span(), uuid, grant.generation);
+        SessionRecord record;
+        record.prev = prev;
+        record.C = enc.C;
+        record.E = enc.E;
+        const Hash fields =
+            SessionFieldsHash(data_tape_file, block_factor, EncapsulationHash(record), GenesisHash(genesis));
+
+        IssuerCard::SessionGrant grant = issuer.BeginSession(genesis.uuid, prev, fields);
+        record.generation = grant.generation;
+        record.start_signature = std::move(grant.start_signature);
+        SessionReadKeys keys = DeriveSessionKeys(enc.shared.span(), genesis.uuid, grant.generation);
 
         WriteSession session{
-            uuid,
-            SessionRecord{grant.generation, prev, signer.pub, std::move(grant.certificate), enc.C, enc.E},
-            std::move(signer.secret),
+            genesis.uuid,
+            std::move(record),
+            data_tape_file,
+            block_factor,
             std::move(keys.data_key),
             std::move(keys.index_key),
             std::move(grant.name_key),
         };
-        if (!VerifySessionRecord(issuer_key, uuid, session.record))
-            throw CryptoError("BeginWriteSession: the issuer card's session certificate does not verify");
+        if (!VerifySessionStart(genesis, session.record, data_tape_file, block_factor))
+            throw CryptoError("BeginWriteSession: the issuer card's start signature does not verify");
         return session;
     }
 
-    std::vector<std::byte> SignHeader(const WriteSession &session, std::span<const std::byte> header)
+    CardSignature EndWriteSession(IssuerCard &issuer, const WriteSession &session, const Hash &statement_hash)
     {
-        return SlhDsaSign(session.signer_secret.span(), HeaderSignedBytes(header));
+        const IssuerPublicKey issuer_key = issuer.PublicKey();
+        CardSignature signature = issuer.EndSession(session.uuid, session.record.generation, statement_hash);
+        if (!VerifyStatementSignature(issuer_key, session.uuid, session.record.generation, statement_hash, signature))
+            throw CryptoError("EndWriteSession: the issuer card's statement signature does not verify");
+        return signature;
     }
 
-    std::vector<std::byte> SignStatement(const WriteSession &session, const Hash &statement_hash)
+    bool VerifySessionStart(const TapeGenesis &genesis, const SessionRecord &record, std::uint32_t data_tape_file,
+                            std::uint32_t block_factor)
     {
-        return SlhDsaSign(session.signer_secret.span(), StatementSignedBytes(statement_hash));
+        const Hash fields =
+            SessionFieldsHash(data_tape_file, block_factor, EncapsulationHash(record), GenesisHash(genesis));
+        const auto message = SessionStartMessage(genesis.uuid, record.generation, record.prev, fields);
+        return VerifyCardSignature(genesis.issuer, message, record.start_signature);
     }
 
-    bool VerifySessionRecord(const IssuerPublicKey &issuer, const TapeUuid &uuid, const SessionRecord &record)
+    bool VerifyStatementSignature(const IssuerPublicKey &issuer, const TapeUuid &uuid, std::uint64_t generation,
+                                  const Hash &statement_hash, const CardSignature &signature)
     {
-        const auto message =
-            SessionCertMessage(uuid, record.generation, Sha256Of(record.signer_pub), record.prev);
-        return VerifyCardSignature(issuer, message, record.certificate);
-    }
-
-    bool VerifyHeaderSignature(const SessionRecord &record, std::span<const std::byte> header,
-                               std::span<const std::byte> signature)
-    {
-        return SlhDsaVerify(record.signer_pub, HeaderSignedBytes(header), signature);
-    }
-
-    bool VerifyStatementSignature(const SessionRecord &record, const Hash &statement_hash,
-                                  std::span<const std::byte> signature)
-    {
-        return SlhDsaVerify(record.signer_pub, StatementSignedBytes(statement_hash), signature);
+        return VerifyCardSignature(issuer, StatementMessage(uuid, generation, statement_hash), signature);
     }
 
     bool VerifyFinal(const IssuerPublicKey &issuer, const TapeUuid &uuid, const Hash &final_hash,

@@ -155,9 +155,10 @@ static void test_issuer_state_survives()
         card->Logout();
         genesis = StartTape(*card);
         CHECK(card->Remaining() == 5);
-        const WriteSession s1 = BeginWriteSession(*card, genesis.uuid, genesis.keys.tape_pub, GenesisHash(genesis));
-        CHECK(s1.record.generation == 1 && s1.record.certificate.number == 1);
-        tip = Sha256Of(AsBytes("statement 1"));
+        // A session is started and the run ends before its statement, as after a crash.
+        const WriteSession s1 = BeginWriteSession(*card, genesis, GenesisHash(genesis), 1, 128);
+        CHECK(s1.record.generation == 1 && s1.record.start_signature.number == 1);
+        tip = Sha256Of(AsBytes("statement 2"));
     }
     {
         // Run 4: the card continues exactly where it stopped.
@@ -165,28 +166,34 @@ static void test_issuer_state_survives()
         CHECK(card->Remaining() == 4);
         const auto ledger = card->Ledger();
         CHECK(ledger.size() == 1 && ledger[0].uuid == genesis.uuid && ledger[0].sessions == 1 && !ledger[0].finished);
+        CHECK(ledger[0].session_open && ledger[0].newest == GenesisHash(genesis)); // the open session survived
         CHECK(VerifyGenesis(genesis)); // signed by the key the file still holds
         const SecureBytes<kKeySize> name_key = card->NameKey(genesis.uuid);
-        const WriteSession s2 = BeginWriteSession(*card, genesis.uuid, genesis.keys.tape_pub, tip);
-        CHECK(s2.record.generation == 2);           // never session 1 again
-        CHECK(s2.record.certificate.number == 2);   // never signature number 1 again
-        CHECK(VerifySessionRecord(issuer_key, genesis.uuid, s2.record));
+        const WriteSession s2 = BeginWriteSession(*card, genesis, GenesisHash(genesis), 1, 128);
+        CHECK(s2.record.generation == 2);               // never session 1 again
+        CHECK(s2.record.start_signature.number == 2);   // never signature number 1 again
+        CHECK(VerifySessionStart(genesis, s2.record, 1, 128));
         CHECK(ConstantTimeEqual(s2.name_key.span(), name_key.span()));
         CHECK(card->Remaining() == 3);
+        const CardSignature statement_sig = EndWriteSession(*card, s2, tip);
+        CHECK(statement_sig.number == 3);
+        CHECK(VerifyStatementSignature(issuer_key, genesis.uuid, 2, tip, statement_sig));
     }
     {
-        // Run 5: finish; a later run cannot reopen the tape.
+        // Run 5: the card remembers the statement it signed; a later run can only close the tape there.
         const auto card = OpenIssuerCard("soft:issuer.card");
+        CHECK(card->Remaining() == 2 && !card->Ledger()[0].session_open && card->Ledger()[0].newest == tip);
+        CHECK_CARD_ERROR(card->Finish(genesis.uuid, Sha256Of(AsBytes("something else"))), CardStatus::WrongPrevious);
         const CardSignature final_signature = card->Finish(genesis.uuid, tip);
-        CHECK(final_signature.number == 3 && VerifyFinal(issuer_key, genesis.uuid, tip, final_signature));
+        CHECK(final_signature.number == 4 && VerifyFinal(issuer_key, genesis.uuid, tip, final_signature));
     }
     {
         const auto card = OpenIssuerCard("soft:issuer.card");
-        CHECK(card->Remaining() == 2 && card->Ledger()[0].finished);
+        CHECK(card->Remaining() == 1 && card->Ledger()[0].finished);
         CHECK_CARD_ERROR(card->BeginSession(genesis.uuid, tip, tip), CardStatus::TapeFinished);
-        CHECK(card->Remaining() == 2); // a refusal costs nothing, on disk as in memory
+        CHECK(card->Remaining() == 1); // a refusal costs nothing, on disk as in memory
     }
-    CHECK(OpenIssuerCard("soft:issuer.card")->Remaining() == 2);
+    CHECK(OpenIssuerCard("soft:issuer.card")->Remaining() == 1);
 
     // Restore: an opening card file opens the tape, and counts its unwraps across runs.
     std::puts("-- opening card file: unwrap count and PIN tries survive between runs");
