@@ -201,6 +201,85 @@ namespace tapir::security
         return *acc;
     }
 
+    namespace
+    {
+        // Root of the RFC 6962 tree over a run of leaf hashes (not empty).
+        Hash RootOf(std::span<const Hash> leaves)
+        {
+            MerkleBuilder tree;
+            for (const Hash &leaf : leaves)
+                tree.Add(leaf);
+            return tree.Root();
+        }
+
+        // The largest power of two smaller than n (n > 1): where RFC 6962 splits a tree.
+        std::size_t SplitPoint(std::size_t n)
+        {
+            std::size_t k = 1;
+            while (k * 2 < n)
+                k *= 2;
+            return k;
+        }
+    } // namespace
+
+    std::vector<Hash> MerkleInclusionPath(std::span<const Hash> leaves, std::uint64_t index)
+    {
+        if (index >= leaves.size())
+            throw std::out_of_range("MerkleInclusionPath: no such leaf");
+        // PATH(m, D[n]) of the RFC, walked from the top; the hashes come out
+        // highest first and are turned round at the end.
+        std::vector<Hash> path;
+        auto m = static_cast<std::size_t>(index);
+        while (leaves.size() > 1)
+        {
+            const std::size_t k = SplitPoint(leaves.size());
+            if (m < k)
+            {
+                path.push_back(RootOf(leaves.subspan(k)));
+                leaves = leaves.first(k);
+            }
+            else
+            {
+                path.push_back(RootOf(leaves.first(k)));
+                leaves = leaves.subspan(k);
+                m -= k;
+            }
+        }
+        std::reverse(path.begin(), path.end());
+        return path;
+    }
+
+    bool VerifyMerkleInclusion(const Hash &leaf, std::uint64_t index, std::uint64_t tree_size,
+                               std::span<const Hash> path, const Hash &root)
+    {
+        if (index >= tree_size)
+            return false;
+        std::uint64_t fn = index, sn = tree_size - 1;
+        Hash r = leaf;
+        for (const Hash &p : path)
+        {
+            if (sn == 0)
+                return false; // more hashes than the tree has levels
+            if ((fn & 1) != 0 || fn == sn)
+            {
+                r = NodeHash(p, r);
+                // A node that was moved up unchanged has no sibling on those levels.
+                while ((fn & 1) == 0 && fn != 0)
+                {
+                    fn >>= 1;
+                    sn >>= 1;
+                }
+            }
+            else
+            {
+                r = NodeHash(r, p);
+            }
+            fn >>= 1;
+            sn >>= 1;
+        }
+        return sn == 0 && r == root;
+    }
+
     // ── header blocks ────────────────────────────────────────────────────────────
 
     SessionHeader MakeHeader(const TapeGenesis &genesis, const WriteSession &session)

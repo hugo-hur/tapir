@@ -231,6 +231,147 @@ static void test_frames()
     CHECK(OpenFrameAny(key.span(), uuid, gen, 8, last_block, out) == FrameKind::Damaged && all_zero(out));
 }
 
+// A SHA-256 value written as 64 hex digits.
+static Hash hex_hash(std::string_view hex)
+{
+    Hash out{};
+    const auto digit = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
+    for (std::size_t i = 0; i < out.size() && 2 * i + 1 < hex.size(); ++i)
+        out[i] = static_cast<std::byte>(digit(hex[2 * i]) * 16 + digit(hex[2 * i + 1]));
+    return out;
+}
+
+// The tree is the one of RFC 6962. These are the test values of the Certificate
+// Transparency reference implementation (eight inputs, the root after each one,
+// and inclusion proofs), also reproduced with an independent implementation of
+// the RFC's recursive definition.
+static void test_rfc6962()
+{
+    std::puts("-- hash tree: the Certificate Transparency (RFC 6962) test values");
+    const std::vector<std::vector<std::byte>> inputs = [] {
+        std::vector<std::vector<std::byte>> v;
+        for (const std::vector<int> &bytes : std::vector<std::vector<int>>{
+                 {}, {0x00}, {0x10}, {0x20, 0x21}, {0x30, 0x31}, {0x40, 0x41, 0x42, 0x43},
+                 {0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57},
+                 {0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f}})
+        {
+            std::vector<std::byte> one;
+            for (const int b : bytes)
+                one.push_back(static_cast<std::byte>(b));
+            v.push_back(std::move(one));
+        }
+        return v;
+    }();
+    const std::array<std::string_view, 8> roots{
+        "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+        "fac54203e7cc696cf0dfcb42c92a1d9dbaf70ad9e621f4bd8d98662f00e3c125",
+        "aeb6bcfe274b70a14fb067a5e5578264db0fa9b51af5e0ba159158f329e06e77",
+        "d37ee418976dd95753c1c73862b9398fa2a2cf9b4ff0fdfe8b30cd95209614b7",
+        "4e3bbb1f7b478dcfe71fb631631519a3bca12c9aefca1612bfce4c13a86264d4",
+        "76e67dadbcdf1e10e1b74ddc608abd2f98dfb16fbce75277b5232a127f2087ef",
+        "ddb89be403809e325750d3d263cd78929c2942b7942a34b77e122c9594a74c8c",
+        "5dc9da79a70659a9ad559cb701ded9a2ab9d823aad2f4960cfe370eff4604328",
+    };
+
+    // The RFC's leaf hash is H(0x00 ‖ data); ours is that with data = k ‖ block.
+    std::vector<Hash> leaves;
+    MerkleBuilder tree;
+    for (std::size_t n = 0; n < inputs.size(); ++n)
+    {
+        std::vector<std::byte> prefixed{std::byte{0x00}};
+        prefixed.insert(prefixed.end(), inputs[n].begin(), inputs[n].end());
+        leaves.push_back(Sha256Of(prefixed));
+        tree.Add(leaves.back());
+        CHECK(tree.Root() == hex_hash(roots[n]));
+    }
+    {
+        // A leaf of ours, taken apart: the block number is simply the first 8 bytes of the entry.
+        const std::vector<std::byte> block = pattern(100, 7);
+        std::vector<std::byte> entry(9); // the 0x00 prefix, then k = 5 as 8 bytes, big-endian
+        entry[8] = std::byte{5};
+        entry.insert(entry.end(), block.begin(), block.end());
+        CHECK(LeafHash(5, block) == Sha256Of(entry));
+    }
+
+    // Inclusion proofs for (leaf, tree size), lowest hash first.
+    struct Proof
+    {
+        std::uint64_t index, size;
+        std::vector<std::string_view> path;
+    };
+    const std::vector<Proof> proofs{
+        {0, 1, {}},
+        {0, 8,
+         {"96a296d224f285c67bee93c30f8a309157f0daa35dc5b87e410b78630a09cfc7",
+          "5f083f0a1a33ca076a95279832580db3e0ef4584bdff1f54c8a360f50de3031e",
+          "6b47aaf29ee3c2af9af889bc1fb9254dabd31177f16232dd6aab035ca39bf6e4"}},
+        {5, 8,
+         {"bc1a0643b12e4d2d7c77918f44e0f4f79a838b6cf9ec5b5c283e1f4d88599e6b",
+          "ca854ea128ed050b41b35ffc1b87b8eb2bde461e9e3b5596ece6b9d5975a0ae0",
+          "d37ee418976dd95753c1c73862b9398fa2a2cf9b4ff0fdfe8b30cd95209614b7"}},
+        {2, 3, {"fac54203e7cc696cf0dfcb42c92a1d9dbaf70ad9e621f4bd8d98662f00e3c125"}},
+        {1, 5,
+         {"6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+          "5f083f0a1a33ca076a95279832580db3e0ef4584bdff1f54c8a360f50de3031e",
+          "bc1a0643b12e4d2d7c77918f44e0f4f79a838b6cf9ec5b5c283e1f4d88599e6b"}},
+        {4, 5, {"d37ee418976dd95753c1c73862b9398fa2a2cf9b4ff0fdfe8b30cd95209614b7"}},
+        {6, 7,
+         {"0ebc5d3437fbe2db158b9f126a1d118e308181031d0a949f8dededebc558ef6a",
+          "d37ee418976dd95753c1c73862b9398fa2a2cf9b4ff0fdfe8b30cd95209614b7"}},
+    };
+    for (const Proof &proof : proofs)
+    {
+        std::vector<Hash> want;
+        for (const std::string_view h : proof.path)
+            want.push_back(hex_hash(h));
+        const std::span<const Hash> in_tree = std::span(leaves).first(proof.size);
+        CHECK(MerkleInclusionPath(in_tree, proof.index) == want);
+        CHECK(VerifyMerkleInclusion(leaves[proof.index], proof.index, proof.size, want, hex_hash(roots[proof.size - 1])));
+    }
+    CHECK_THROWS(MerkleInclusionPath(std::span(leaves).first(3), 3));
+
+    // Every leaf of every size up to 70, and nothing else, passes.
+    std::puts("-- hash tree: inclusion proofs accept the right block and nothing else");
+    std::vector<Hash> many;
+    bool all_pass = true, none_wrong = true;
+    for (std::uint64_t n = 1; n <= 70; ++n)
+    {
+        const std::array<std::byte, 1> content{static_cast<std::byte>(n)};
+        many.push_back(LeafHash(n - 1, content));
+        const Hash root = naive_root(many);
+        for (std::uint64_t i = 0; i < n; ++i)
+        {
+            const std::vector<Hash> path = MerkleInclusionPath(many, i);
+            all_pass = all_pass && VerifyMerkleInclusion(many[i], i, n, path, root);
+            all_pass = all_pass && (std::uint64_t{1} << path.size()) < 2 * n; // never longer than the tree is high
+            // Another position, another leaf, a changed, shortened or lengthened path.
+            // (Not: another tree size. A proof is only as good as the size it is
+            // checked against, which is why the statement signs the block count
+            // together with the root.)
+            none_wrong = none_wrong && !VerifyMerkleInclusion(many[i], (i + 1) % n == i ? i + 1 : (i + 1) % n, n, path, root);
+            none_wrong = none_wrong && !VerifyMerkleInclusion(many[i], n, n, path, root);
+            if (n > 1)
+            {
+                none_wrong = none_wrong && !VerifyMerkleInclusion(many[(i + 1) % n], i, n, path, root);
+                std::vector<Hash> bent = path;
+                bent.back()[3] ^= std::byte{0x01};
+                none_wrong = none_wrong && !VerifyMerkleInclusion(many[i], i, n, bent, root);
+                bent = path;
+                bent.pop_back();
+                none_wrong = none_wrong && !VerifyMerkleInclusion(many[i], i, n, bent, root);
+            }
+            std::vector<Hash> longer = path;
+            longer.push_back(root);
+            none_wrong = none_wrong && !VerifyMerkleInclusion(many[i], i, n, longer, root);
+            Hash other_root = root;
+            other_root[0] ^= std::byte{0x01};
+            none_wrong = none_wrong && !VerifyMerkleInclusion(many[i], i, n, path, other_root);
+        }
+    }
+    CHECK(all_pass);
+    CHECK(none_wrong);
+}
+
 static void test_hash_tree()
 {
     std::puts("-- hash tree: streaming builder equals the level-by-level definition");
@@ -652,6 +793,7 @@ int main()
     test_uuid_text();
     test_frames();
     test_hash_tree();
+    test_rfc6962();
     test_statement_bytes();
     test_tape();
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);

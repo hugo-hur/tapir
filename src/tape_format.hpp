@@ -105,6 +105,12 @@ namespace tapir::security
     //   leaf_k = H(0x00 ‖ k ‖ tape block k)          k = 0 … m, header blocks included
     //   node   = H(0x01 ‖ left ‖ right)              an odd node moves up unchanged
     //
+    // This is the Merkle tree of RFC 6962 (Certificate Transparency), section
+    // 2.1, over the entries  k ‖ tape block k  with k as 8 bytes, big-endian: the
+    // same leaf and node prefixes and the same shape. Its standard inclusion
+    // proofs therefore apply as they are (below). The tests hold the published
+    // Certificate Transparency test values.
+    //
     // Built while streaming: MerkleBuilder keeps one hash per tree level.
     Hash LeafHash(std::uint64_t k, std::span<const std::byte> tape_block);
 
@@ -120,6 +126,20 @@ namespace tapir::security
         std::vector<std::optional<Hash>> levels_; // levels_[i]: root of a full subtree of 2^i leaves
         std::uint64_t count_ = 0;
     };
+
+    // Inclusion proof, RFC 6962 section 2.1.1: the hashes that lead from leaf
+    // `index` up to the root of the tree over `leaves`, lowest first. With it,
+    // one block is shown to belong to a signed statement without the other
+    // blocks. Recomputes subtree roots from the leaves, so it costs a pass over
+    // all of them. Throws std::out_of_range if `index` is not a leaf.
+    std::vector<Hash> MerkleInclusionPath(std::span<const Hash> leaves, std::uint64_t index);
+
+    // Check such a proof (the algorithm of RFC 9162 section 2.1.3.2): true only
+    // if `leaf` is leaf number `index` of a tree of `tree_size` leaves with this
+    // root. Take `tree_size` and `root` from the same signed statement (its
+    // block count and root): a root alone does not fix the size of its tree.
+    [[nodiscard]] bool VerifyMerkleInclusion(const Hash &leaf, std::uint64_t index, std::uint64_t tree_size,
+                                             std::span<const Hash> path, const Hash &root);
 
     // ── header blocks ────────────────────────────────────────────────────────────
     //
