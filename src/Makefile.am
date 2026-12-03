@@ -9,7 +9,7 @@ libtapir_a_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(JSON_CFLAGS) $(CRYPTO_CFLAGS)
 # The encryption code (primitives, card interfaces, tape keys) needs OpenSSL >= 3.5;
 # see configure --enable-encryption.
 if TAPIR_ENCRYPTION
-libtapir_a_SOURCES += crypto.cpp crypto.hpp card.cpp card.hpp tape_keys.cpp tape_keys.hpp \
+libtapir_a_SOURCES += crypto.cpp crypto.hpp lms.cpp lms.hpp card.cpp card.hpp tape_keys.cpp tape_keys.hpp \
                       tape_format.cpp tape_format.hpp tape_manifest.cpp tape_manifest.hpp \
                       tape_stream.cpp tape_stream.hpp session_entries.cpp session_entries.hpp \
                       encrypted_append.cpp encrypted_append.hpp \
@@ -55,7 +55,8 @@ AM_TESTS_ENVIRONMENT = TAPIR_BIN_DIR='$(abs_builddir)'; export TAPIR_BIN_DIR; \
                        TAPIR_TEST_SRCDIR='$(abs_srcdir)'; export TAPIR_TEST_SRCDIR;
 EXTRA_DIST           = test_tape_lib.sh test_tape_mount.sh test_tape_import.sh \
                        test_tape_append.sh test_tape_import_fix.sh test_tape_upgrade.sh \
-                       test_tape_ew.sh
+                       test_tape_ew.sh \
+                       gen_test_vectors_lms.py
 
 # Device-free unit tests of the encryption primitives: known-answer vectors,
 # round trips and tamper checks. Built only with TAPIR_ENCRYPTION.
@@ -65,6 +66,14 @@ TESTS          += test_crypto
 test_crypto_SOURCES  = test_crypto.cpp test_vectors_composite_kem.hpp
 test_crypto_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(CRYPTO_CFLAGS)
 test_crypto_LDADD    = libtapir.a $(CRYPTO_LIBS)
+
+# Checking LMS hash-based signatures (RFC 8554), the issuer card's scheme:
+# fixed keys and signatures from gen_test_vectors_lms.py, and refusals.
+check_PROGRAMS += test_lms
+TESTS          += test_lms
+test_lms_SOURCES  = test_lms.cpp test_vectors_lms.hpp
+test_lms_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(CRYPTO_CFLAGS)
+test_lms_LDADD    = libtapir.a $(CRYPTO_LIBS)
 
 # The card interfaces and the tape-key layer, driven through the software cards:
 # tape start, write sessions, public verification and restore, with no hardware.

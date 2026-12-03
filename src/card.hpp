@@ -82,17 +82,22 @@ namespace tapir::security
 
     // ── issuer card signatures ───────────────────────────────────────────────────
     //
-    // The real issuer applet will sign with a stateful hash-based scheme (still to
-    // be chosen and measured on the card). What matters to the format is fixed
-    // already: a key can make only a set number of signatures, and every signature
-    // carries its running number, so the order of everything a card signed is
-    // public. The scheme itself is a tagged choice so a tape says which one it uses.
+    // The real issuer applet signs with LMS, the stateful hash-based scheme of
+    // RFC 8554. What that gives the format: a key can make only a set number of
+    // signatures, and every signature carries its running number, so the order
+    // of everything a card signed is public. The scheme is a tagged choice so a
+    // tape says which one it uses.
     enum class CardSignatureScheme : std::uint8_t
     {
         // Software card only: SLH-DSA-SHA2-256s over
-        // "tapir/v2/card-sig" ‖ 0 ‖ number ‖ message. Development and tests.
+        // "tapir/v2/card-sig" ‖ 0 ‖ number ‖ message. Development and tests,
+        // until the software card is the card's own Java code in a simulator.
         SoftSlhDsaSha2_256s = 1,
-        // The card's hash-based scheme gets the next number when it is chosen.
+        // The card: LMS on SHA-256, one tree (lms.hpp). The key is the 56-byte LMS
+        // public key of the RFC, which names the tree height and the Winternitz
+        // width. A signature is the RFC's LMS signature over the message as it
+        // is. tapir only checks these; nothing in tapir can make one.
+        LmsSha256 = 2,
     };
 
     struct IssuerPublicKey
@@ -104,7 +109,9 @@ namespace tapir::security
 
     struct CardSignature
     {
-        std::uint32_t number = 0; // position in the key's supply, counted from 0
+        // Position in the key's supply, counted from 0. An LMS signature carries
+        // the same number inside `bytes`; one where the two differ is refused.
+        std::uint32_t number = 0;
         std::vector<std::byte> bytes;
         friend bool operator==(const CardSignature &, const CardSignature &) = default;
     };

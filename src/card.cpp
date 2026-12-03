@@ -4,6 +4,7 @@
 #include "card.hpp"
 
 #include "byte_writer.hpp"
+#include "lms.hpp"
 #include "security.hpp"
 
 #include <algorithm>
@@ -51,6 +52,10 @@ namespace tapir::security
             return SlhDsaVerify(std::span<const std::byte, kSlhDsaPublicSize>(key.key), signed_bytes,
                                 signature.bytes);
         }
+        case CardSignatureScheme::LmsSha256:
+            // The number beside the signature must be the one the signature itself carries.
+            return LmsSignatureNumber(signature.bytes) == signature.number &&
+                   LmsVerify(key.key, message, signature.bytes);
         }
         return false; // a scheme this build does not know
     }
