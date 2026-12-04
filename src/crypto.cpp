@@ -80,6 +80,7 @@ namespace tapir::security
         using EcPointPtr = std::unique_ptr<EC_POINT, EcPointDeleter>;
 
         inline constexpr char kMlKemName[] = "ML-KEM-1024";
+        inline constexpr char kMlDsaName[] = "ML-DSA-87";
         inline constexpr char kP384Group[] = "P-384";
         // The Label of id-MLKEM1024-ECDH-P384-SHA3-256 in draft-ietf-lamps-pq-composite-kem-23.
         inline constexpr std::string_view kCompositeLabel = "MLKEM1024-P384";
@@ -526,6 +527,36 @@ namespace tapir::security
         const auto ss_ec = P384Shared(secret.p384.span(), E);
         const auto ss_pq = MlKemDecaps(secret.mlkem_seed.span(), C);
         return HybridCombine(ss_pq.span(), ss_ec.span(), E, pub.p384);
+    }
+
+    // ── ML-DSA-87 (FIPS 204), checking only ──────────────────────────────────────
+
+    bool MlDsa87Verify(std::span<const std::byte> public_key, std::span<const std::byte> message,
+                       std::span<const std::byte> signature)
+    {
+        if (public_key.size() != kMlDsa87PublicSize || signature.size() != kMlDsa87SignatureSize)
+            return false;
+        PkeyPtr key;
+        try
+        {
+            OSSL_PARAM params[] = {OctetParam(OSSL_PKEY_PARAM_PUB_KEY, public_key), OSSL_PARAM_construct_end()};
+            key = FromParams(kMlDsaName, EVP_PKEY_PUBLIC_KEY, params, "ML-DSA public key import failed");
+        }
+        catch (const CryptoError &)
+        {
+            return false; // bytes that are no ML-DSA key: a wrong key, not an error
+        }
+        MdCtxPtr md(EVP_MD_CTX_new());
+        // No digest name: pure ML-DSA, which hashes the message itself; empty context string.
+        Require(md != nullptr &&
+                    EVP_DigestVerifyInit_ex(md.get(), nullptr, nullptr, nullptr, nullptr, key.get(), nullptr) == 1,
+                "ML-DSA verification setup failed");
+        const std::byte none{};
+        const int rc = EVP_DigestVerify(md.get(), U8(signature.data()), signature.size(),
+                                        U8(message.empty() ? &none : message.data()), message.size());
+        if (rc != 1)
+            ERR_clear_error(); // a wrong signature is an answer, not an error
+        return rc == 1;
     }
 
 } // namespace tapir::security

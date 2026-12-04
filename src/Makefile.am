@@ -57,7 +57,7 @@ AM_TESTS_ENVIRONMENT = TAPIR_BIN_DIR='$(abs_builddir)'; export TAPIR_BIN_DIR; \
 EXTRA_DIST           = test_tape_lib.sh test_tape_mount.sh test_tape_import.sh \
                        test_tape_append.sh test_tape_import_fix.sh test_tape_upgrade.sh \
                        test_tape_ew.sh \
-                       gen_test_vectors_lms.py
+                       gen_test_vectors_lms.py gen_test_vectors_hss.py gen_test_vectors_mldsa.py
 
 # Device-free unit tests of the encryption primitives: known-answer vectors,
 # round trips and tamper checks. Built only with TAPIR_ENCRYPTION.
@@ -68,11 +68,12 @@ test_crypto_SOURCES  = test_crypto.cpp test_vectors_composite_kem.hpp
 test_crypto_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(CRYPTO_CFLAGS)
 test_crypto_LDADD    = libtapir.a $(CRYPTO_LIBS)
 
-# Checking LMS hash-based signatures (RFC 8554), the issuer card's scheme:
-# fixed keys and signatures from gen_test_vectors_lms.py, and refusals.
+# Checking the cards' signatures: LMS (RFC 8554), the issuer card's scheme, and
+# HSS and ML-DSA-87, which a master card may use. Fixed keys and signatures from
+# gen_test_vectors_{lms,hss,mldsa}.py (HSS includes RFC 8554 Test Case 1), and refusals.
 check_PROGRAMS += test_lms
 TESTS          += test_lms
-test_lms_SOURCES  = test_lms.cpp test_vectors_lms.hpp
+test_lms_SOURCES  = test_lms.cpp test_vectors_lms.hpp test_vectors_hss.hpp test_vectors_mldsa.hpp
 test_lms_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(CRYPTO_CFLAGS)
 test_lms_LDADD    = libtapir.a $(CRYPTO_LIBS)
 

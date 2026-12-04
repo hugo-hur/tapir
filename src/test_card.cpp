@@ -17,6 +17,9 @@
 #include "tape_keys.hpp"
 #include "trust.hpp"
 
+#include <openssl/core_names.h>
+#include <openssl/evp.h>
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -1151,6 +1154,134 @@ static void test_certificates(std::span<const OpeningKey> key_list)
     }
 }
 
+// A stand-in for a PKCS#11 3.2 device with ML-DSA-87, for the test only: tapir
+// itself never signs. The key is made by OpenSSL in this process.
+class MlDsaTestMaster
+{
+public:
+    MlDsaTestMaster() : key_(EVP_PKEY_Q_keygen(nullptr, nullptr, "ML-DSA-87"))
+    {
+        if (!key_)
+            throw std::runtime_error("ML-DSA-87 key generation failed");
+        std::size_t len = 0;
+        EVP_PKEY_get_octet_string_param(key_, OSSL_PKEY_PARAM_PUB_KEY, nullptr, 0, &len);
+        pub_.resize(len);
+        EVP_PKEY_get_octet_string_param(key_, OSSL_PKEY_PARAM_PUB_KEY,
+                                        reinterpret_cast<unsigned char *>(pub_.data()), len, &len);
+    }
+    ~MlDsaTestMaster() { EVP_PKEY_free(key_); }
+    MlDsaTestMaster(const MlDsaTestMaster &) = delete;
+    MlDsaTestMaster &operator=(const MlDsaTestMaster &) = delete;
+
+    IssuerPublicKey PublicKey() const { return IssuerPublicKey{CardSignatureScheme::MlDsa87, pub_}; }
+
+    IssuerCertificate Certify(const IssuerPublicKey &writer, const Hash &key_list_hash) const
+    {
+        const auto msg = IssuerCertMessage(writer, key_list_hash);
+        EVP_MD_CTX *md = EVP_MD_CTX_new();
+        std::vector<std::byte> sig(kMlDsa87SignatureSize);
+        std::size_t len = sig.size();
+        const bool ok = md && EVP_DigestSignInit_ex(md, nullptr, nullptr, nullptr, nullptr, key_, nullptr) == 1 &&
+                        EVP_DigestSign(md, reinterpret_cast<unsigned char *>(sig.data()), &len,
+                                       reinterpret_cast<const unsigned char *>(msg.data()), msg.size()) == 1;
+        EVP_MD_CTX_free(md);
+        if (!ok || len != sig.size())
+            throw std::runtime_error("ML-DSA-87 signing failed");
+        return IssuerCertificate{PublicKey(), CardSignature{0, std::move(sig)}};
+    }
+
+private:
+    EVP_PKEY *key_;
+    std::vector<std::byte> pub_;
+};
+
+// The same LMS key and signature in the one-level HSS form (lms.hpp).
+static std::vector<std::byte> with_u32_prefix(std::uint32_t v, std::span<const std::byte> bytes)
+{
+    std::vector<std::byte> out{static_cast<std::byte>(v >> 24), static_cast<std::byte>(v >> 16),
+                               static_cast<std::byte>(v >> 8), static_cast<std::byte>(v)};
+    out.insert(out.end(), bytes.begin(), bytes.end());
+    return out;
+}
+
+static void test_master_schemes(std::span<const OpeningKey> key_list)
+{
+    std::puts("-- master cards of other kinds: HSS (as PKCS#11 CKM_HSS signs) and ML-DSA-87");
+    using tapir::security::testing::TestMaster;
+    MasterCard &lms_master = TestMaster();
+
+    // HSS: the simulated master's LMS key and signature with the one-level prefixes,
+    // which is what an HSS device with one level gives out.
+    SimIssuerCard writer_h(kAdminPin, 8);
+    writer_h.Login(kAdminPin);
+    writer_h.GenerateKeys();
+    writer_h.LoadKeyList(key_list);
+    const IssuerCertificate lms_cert = lms_master.Certify(writer_h.PublicKey(), KeyListHash(key_list));
+    IssuerCertificate hss_cert;
+    hss_cert.master = IssuerPublicKey{CardSignatureScheme::HssSha256, with_u32_prefix(1, lms_cert.master.key)};
+    hss_cert.signature = CardSignature{lms_cert.signature.number, with_u32_prefix(0, lms_cert.signature.bytes)};
+    CHECK(VerifyIssuerCertificate(hss_cert, writer_h.PublicKey(), KeyListHash(key_list)));
+    writer_h.LoadCertificate(IssuerCertificateBytes(hss_cert));
+    writer_h.Logout();
+    const TapeGenesis tape_h = StartTape(writer_h);
+    CHECK(tape_h.certificate.master.scheme == CardSignatureScheme::HssSha256);
+    const Hash fp_hss = IssuerFingerprint(hss_cert.master);
+    CHECK(VerifyTrust(tape_h, TrustPolicy{{fp_hss}, {}}) == TrustStatus::Ok);
+    // The same tree under its LMS fingerprint is another master: the scheme is part of what is trusted.
+    CHECK(VerifyTrust(tape_h, TrustPolicy{{IssuerFingerprint(lms_master.PublicKey())}, {}}) ==
+          TrustStatus::UntrustedMaster);
+    {
+        const auto back = GenesisFromJson(GenesisToJson(tape_h));
+        CHECK(back && VerifyTrust(*back, TrustPolicy{{fp_hss}, {}}) == TrustStatus::Ok);
+        TapeGenesis g = tape_h;
+        g.certificate.signature.number += 1; // the number beside an HSS signature must be its own
+        CHECK(VerifyTrust(g, TrustPolicy{{fp_hss}, {}}) == TrustStatus::BadCertificate);
+    }
+
+    // ML-DSA-87: a stateless master; its signatures carry no number.
+    const MlDsaTestMaster mldsa;
+    SimIssuerCard writer_d(kAdminPin, 8);
+    writer_d.Login(kAdminPin);
+    writer_d.GenerateKeys();
+    writer_d.LoadKeyList(key_list);
+    const IssuerCertificate dsa_cert = mldsa.Certify(writer_d.PublicKey(), KeyListHash(key_list));
+    writer_d.LoadCertificate(IssuerCertificateBytes(dsa_cert));
+    writer_d.Logout();
+    const TapeGenesis tape_d = StartTape(writer_d);
+    const Hash fp_dsa = IssuerFingerprint(mldsa.PublicKey());
+    CHECK(VerifyTrust(tape_d, TrustPolicy{{fp_dsa}, {}}) == TrustStatus::Ok);
+    CHECK(VerifyTrust(tape_d, TrustPolicy{{fp_hss}, {}}) == TrustStatus::UntrustedMaster);
+    {
+        const auto back = GenesisFromJson(GenesisToJson(tape_d));
+        CHECK(back && back->certificate == tape_d.certificate &&
+              VerifyTrust(*back, TrustPolicy{{fp_dsa}, {}}) == TrustStatus::Ok);
+        TapeGenesis g = tape_d;
+        g.certificate.signature.bytes[3000] ^= std::byte{0x01};
+        CHECK(VerifyTrust(g, TrustPolicy{{fp_dsa}, {}}) == TrustStatus::BadCertificate);
+        g = tape_d;
+        g.certificate.signature.number = 7;
+        CHECK(VerifyTrust(g, TrustPolicy{{fp_dsa}, {}}) == TrustStatus::BadCertificate);
+    }
+
+    // Masters of all three kinds trusted at once.
+    const TrustPolicy all{{IssuerFingerprint(lms_master.PublicKey()), fp_hss, fp_dsa}, {}};
+    CHECK(VerifyTrust(tape_h, all) == TrustStatus::Ok && VerifyTrust(tape_d, all) == TrustStatus::Ok);
+
+    // A writer card must sign with LMS: only tapir's issuer applet keeps the
+    // session rules. Its signature in HSS form, even with a fitting certificate, is refused.
+    {
+        TapeGenesis g = tape_h;
+        g.issuer = IssuerPublicKey{CardSignatureScheme::HssSha256, with_u32_prefix(1, tape_h.issuer.key)};
+        g.signature = CardSignature{tape_h.signature.number, with_u32_prefix(0, tape_h.signature.bytes)};
+        g.certificate = mldsa.Certify(g.issuer, g.key_list_hash);
+        CHECK(VerifyIssuerCertificate(g.certificate, g.issuer, g.key_list_hash));
+        CHECK(VerifyCardSignature(g.issuer,
+                                  GenesisMessage(g.uuid, g.key_list_hash, TapeKeysHash(g.keys)), g.signature));
+        CHECK(!VerifyGenesis(g));
+        CHECK(VerifyTrust(g, all) == TrustStatus::BadGenesis);
+    }
+}
+
 int main()
 {
     tapir::security::testing::RequireCardSim("test_card");
@@ -1175,6 +1306,7 @@ int main()
     test_issuer_supply(key_list);
     test_statement_links(key_list);
     test_certificates(key_list);
+    test_master_schemes(key_list);
     test_opening_card_rules();
 
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);

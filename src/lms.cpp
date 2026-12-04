@@ -14,6 +14,7 @@
 #include <cstring>
 #include <memory>
 #include <stdexcept>
+#include <vector>
 
 namespace tapir::security
 {
@@ -302,6 +303,113 @@ namespace tapir::security
             h.Final(node.data());
         }
         return std::equal(node.begin(), node.end(), root);
+    }
+
+    // ── HSS: LMS trees in levels (RFC 8554 section 6) ────────────────────────────
+
+    namespace
+    {
+        constexpr std::uint32_t kHssMaxLevels = 8; // section 6: L is 1 to 8
+
+        // The length of the LMS signature at the start of `bytes`, read from the
+        // types it carries; nothing if they are unknown or it does not fit.
+        std::optional<std::size_t> LmsSignatureLengthAt(std::span<const std::byte> bytes) noexcept
+        {
+            if (bytes.size() < 8)
+                return std::nullopt;
+            const auto ots = OtsParamsOf(static_cast<LmOtsType>(GetU32(bytes.data() + 4)));
+            if (!ots)
+                return std::nullopt;
+            const std::size_t type_at = 8 + kN * (ots->p + 1);
+            if (bytes.size() < type_at + 4)
+                return std::nullopt;
+            const auto height = HeightOf(static_cast<LmsType>(GetU32(bytes.data() + type_at)));
+            if (!height)
+                return std::nullopt;
+            const std::size_t len = type_at + 4 + kN * *height;
+            if (bytes.size() < len)
+                return std::nullopt;
+            return len;
+        }
+
+        // An HSS signature cut into its parts: for each level but the last, an
+        // LMS signature and the next level's public key; then the last signature.
+        struct HssParts
+        {
+            std::vector<std::span<const std::byte>> signatures; // L of them
+            std::vector<std::span<const std::byte>> keys;       // the L - 1 lower public keys
+        };
+
+        std::optional<HssParts> SplitHss(std::span<const std::byte> public_key,
+                                         std::span<const std::byte> signature) noexcept
+        {
+            if (public_key.size() != 4 + kLmsPublicKeySize || signature.size() < 4)
+                return std::nullopt;
+            const std::uint32_t levels = GetU32(public_key.data());
+            const std::uint32_t nspk = GetU32(signature.data());
+            if (levels < 1 || levels > kHssMaxLevels || nspk + 1 != levels)
+                return std::nullopt;
+            HssParts parts;
+            std::span<const std::byte> rest = signature.subspan(4);
+            for (std::uint32_t i = 0; i <= nspk; ++i)
+            {
+                const auto len = LmsSignatureLengthAt(rest);
+                if (!len)
+                    return std::nullopt;
+                parts.signatures.push_back(rest.first(*len));
+                rest = rest.subspan(*len);
+                if (i == nspk)
+                    break;
+                if (rest.size() < kLmsPublicKeySize)
+                    return std::nullopt;
+                parts.keys.push_back(rest.first(kLmsPublicKeySize));
+                rest = rest.subspan(kLmsPublicKeySize);
+            }
+            if (!rest.empty())
+                return std::nullopt;
+            return parts;
+        }
+    } // namespace
+
+    bool HssVerify(std::span<const std::byte> public_key, std::span<const std::byte> message,
+                   std::span<const std::byte> signature)
+    {
+        const auto parts = SplitHss(public_key, signature);
+        if (!parts)
+            return false;
+        // Each level signs the public key of the next; the last signs the message.
+        std::span<const std::byte> key = public_key.subspan(4);
+        for (std::size_t i = 0; i < parts->keys.size(); ++i)
+        {
+            if (!LmsVerify(key, parts->keys[i], parts->signatures[i]))
+                return false;
+            key = parts->keys[i];
+        }
+        return LmsVerify(key, message, parts->signatures.back());
+    }
+
+    std::optional<std::uint32_t> HssSignatureNumber(std::span<const std::byte> public_key,
+                                                    std::span<const std::byte> signature) noexcept
+    {
+        const auto parts = SplitHss(public_key, signature);
+        if (!parts)
+            return std::nullopt;
+        // The leaf's position across all levels: each level's q, as digits of
+        // the heights below it.
+        std::uint64_t number = 0;
+        std::span<const std::byte> key = public_key.subspan(4);
+        for (std::size_t i = 0; i < parts->signatures.size(); ++i)
+        {
+            const auto params = LmsParametersOf(key);
+            if (!params)
+                return std::nullopt;
+            number = (number << LmsHeight(params->lms)) + GetU32(parts->signatures[i].data());
+            if (number > 0xffffffffu)
+                return std::nullopt;
+            if (i < parts->keys.size())
+                key = parts->keys[i];
+        }
+        return static_cast<std::uint32_t>(number);
     }
 
 } // namespace tapir::security

@@ -31,6 +31,11 @@ namespace tapir::security
             // The number beside the signature must be the one the signature itself carries.
             return LmsSignatureNumber(signature.bytes) == signature.number &&
                    LmsVerify(key.key, message, signature.bytes);
+        case CardSignatureScheme::HssSha256:
+            return HssSignatureNumber(key.key, signature.bytes) == signature.number &&
+                   HssVerify(key.key, message, signature.bytes);
+        case CardSignatureScheme::MlDsa87:
+            return signature.number == 0 && MlDsa87Verify(key.key, message, signature.bytes);
         }
         return false; // a scheme this build does not know
     }

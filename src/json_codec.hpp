@@ -38,7 +38,7 @@ namespace tapir::security
 
         // Upper bounds for what a record may claim, so that garbage on tape cannot
         // make the reader allocate or loop without limit.
-        inline constexpr std::size_t kMaxCardSignature = 64u * 1024;
+        inline constexpr std::size_t kMaxCardSignature = 128u * 1024; // HSS of 8 levels fits
         inline constexpr std::size_t kMaxIssuerKey = 4u * 1024;
         inline constexpr std::size_t kMaxWraps = 256;
         inline constexpr std::size_t kMaxWrapPart = 16u * 1024; // one part of a wrap, any suite

@@ -4,9 +4,9 @@
 // crypto.hpp — OpenSSL-backed primitives for tapir's encrypted tape format.
 //
 // This is the lowest layer only: secure memory, randomness, HMAC-SHA-256,
-// AES-256-GCM and the hybrid key exchange. It knows nothing about tapes,
-// manifests or cards, and it signs nothing: the issuer card signs (LMS, which
-// tapir only checks, lms.hpp). Needs OpenSSL >= 3.5 (ML-KEM);
+// AES-256-GCM, the hybrid key exchange, and checking ML-DSA-87 signatures. It
+// knows nothing about tapes, manifests or cards, and it signs nothing: the cards
+// sign, and tapir only checks (LMS and HSS in lms.hpp). Needs OpenSSL >= 3.5 (ML-KEM);
 // built only when configure enables encryption (TAPIR_ENCRYPTION).
 //
 // Conventions:
@@ -43,6 +43,8 @@ namespace tapir::security
     inline constexpr std::size_t kMlKemPublicSize = 1568;
     inline constexpr std::size_t kMlKemCiphertextSize = 1568;
     inline constexpr std::size_t kMlKemSharedSize = 32;
+    inline constexpr std::size_t kMlDsa87PublicSize = 2592;
+    inline constexpr std::size_t kMlDsa87SignatureSize = 4627;
 
     class CryptoError : public std::runtime_error
     {
@@ -232,6 +234,13 @@ namespace tapir::security
     SecureBytes<kKeySize> HybridDecaps(const HybridSecretKey &secret, const HybridPublicKey &pub,
                                        std::span<const std::byte, kP384PublicSize> E,
                                        std::span<const std::byte, kMlKemCiphertextSize> C);
+
+    // ── ML-DSA-87 (FIPS 204), checking only ──────────────────────────────────────
+    // A master card may sign with it (card.hpp); tapir only checks. Pure ML-DSA
+    // with an empty context string, as PKCS#11 3.2 CKM_ML_DSA signs by default.
+    // False for a wrong signature, message or key, and for wrong sizes.
+    [[nodiscard]] bool MlDsa87Verify(std::span<const std::byte> public_key, std::span<const std::byte> message,
+                                     std::span<const std::byte> signature);
 
 } // namespace tapir::security
 

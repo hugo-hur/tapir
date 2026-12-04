@@ -13,8 +13,15 @@
 //   signature   u32(q) ‖ u32(LM-OTS type) ‖ C ‖ y[0..p-1] ‖ u32(LMS type) ‖ path
 // q is the signature's number in the key's supply of 2^height signatures.
 //
-// Every SHA-256 parameter set of the RFC is accepted. HSS (several trees in
-// levels) is not here. Needs only SHA-256 from OpenSSL.
+// Every SHA-256 parameter set of the RFC is accepted. Needs only SHA-256 from
+// OpenSSL.
+//
+// HSS (section 6) puts trees in levels: each level signs the public key of the
+// one below, the lowest signs the message. Its forms, also the RFC's:
+//   public key  u32(L) ‖ the top tree's LMS public key                        60 bytes
+//   signature   u32(L - 1) ‖ { LMS signature ‖ next LMS public key } × (L - 1) ‖ LMS signature
+// With L = 1 that is an LMS key and signature with four bytes in front. PKCS#11
+// devices sign HSS (CKM_HSS), so a master card may be one (card.hpp).
 
 #ifndef TAPIR_LMS_HPP
 #define TAPIR_LMS_HPP
@@ -69,6 +76,16 @@ namespace tapir::security
     // OpenSSL has no SHA-256.
     [[nodiscard]] bool LmsVerify(std::span<const std::byte> public_key, std::span<const std::byte> message,
                                  std::span<const std::byte> signature);
+
+    inline constexpr std::size_t kHssPublicKeySize = 4 + kLmsPublicKeySize;
+
+    // RFC 8554 Algorithm 8, for 1 to 8 levels. False for anything wrong or malformed.
+    [[nodiscard]] bool HssVerify(std::span<const std::byte> public_key, std::span<const std::byte> message,
+                                 std::span<const std::byte> signature);
+    // The signature's leaf position across all levels (q of each level, highest
+    // first, as digits of the heights below); nothing if malformed or over 32 bits.
+    std::optional<std::uint32_t> HssSignatureNumber(std::span<const std::byte> public_key,
+                                                    std::span<const std::byte> signature) noexcept;
 
 } // namespace tapir::security
 

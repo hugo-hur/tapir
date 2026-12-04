@@ -117,7 +117,7 @@ public final class IssuerApplet extends Applet {
     private static final byte PIN_TRIES = 3;
     private static final byte PIN_MAX = 32;
     private static final short KEY_LIST_MAX = 16384;
-    private static final short CERT_MAX = 4096;
+    private static final short CERT_MAX = 8192; // an ML-DSA-87 master's certificate is 7232 bytes
     private static final short UUID_LEN = 16;
     private static final short HASH_LEN = 32;
     // In front of the signature in the output buffer of BEGIN SESSION, the largest.

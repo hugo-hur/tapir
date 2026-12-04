@@ -14,7 +14,9 @@
 #include "card.hpp"
 #include "crypto.hpp"
 #include "lms.hpp"
+#include "test_vectors_hss.hpp"
 #include "test_vectors_lms.hpp"
+#include "test_vectors_mldsa.hpp"
 
 #include <algorithm>
 #include <array>
@@ -278,9 +280,113 @@ static void test_card_signature(const std::vector<Case> &cases)
     }
 }
 
+// ── master-card schemes: HSS and ML-DSA-87 ───────────────────────────────────
+
+static void test_hss()
+{
+    std::puts("-- HSS (RFC 8554 section 6): one and two levels, and the RFC's Test Case 1");
+    for (const hss_vectors::Signature &v : hss_vectors::kSignatures)
+    {
+        const auto pub = from_hex(v.public_key);
+        const auto msg = from_hex(v.message);
+        const auto sig = from_hex(v.signature);
+        const std::string name(v.name);
+        CHECK(pub.size() == kHssPublicKeySize);
+        CHECK(HssVerify(pub, msg, sig));
+        CHECK(HssSignatureNumber(pub, sig) == v.number);
+        // As a master card's signature (card.hpp), the number beside it must be its own.
+        const IssuerPublicKey key{CardSignatureScheme::HssSha256, pub};
+        CHECK(VerifyCardSignature(key, msg, CardSignature{v.number, sig}));
+        CHECK(!VerifyCardSignature(key, msg, CardSignature{v.number + 1, sig}));
+        CHECK(!VerifyCardSignature(IssuerPublicKey{CardSignatureScheme::LmsSha256, pub}, msg,
+                                   CardSignature{v.number, sig}));
+
+        // Refused: another message, any changed byte of key or signature, cut or extended.
+        auto m2 = msg;
+        m2.push_back(std::byte{0});
+        CHECK(!HssVerify(pub, m2, sig));
+        bool all_refused = true;
+        for (std::size_t i = 0; i < sig.size(); i += 97)
+        {
+            auto bad = sig;
+            bad[i] ^= std::byte{0x20};
+            all_refused &= !HssVerify(pub, msg, bad);
+        }
+        CHECK(all_refused);
+        for (std::size_t i = 0; i < pub.size(); ++i)
+        {
+            auto bad = pub;
+            bad[i] ^= std::byte{0x01};
+            all_refused &= !HssVerify(bad, msg, sig);
+        }
+        CHECK(all_refused);
+        CHECK(!HssVerify(pub, msg, std::span(sig).first(sig.size() - 1)));
+        auto longer = sig;
+        longer.push_back(std::byte{0});
+        CHECK(!HssVerify(pub, msg, longer));
+        CHECK(!HssVerify(std::span(pub).subspan(4), msg, sig)); // the LMS key without the level count
+        CHECK(!HssSignatureNumber(pub, std::span(sig).first(sig.size() - 1)));
+    }
+
+    // The RFC's two-level case: the levels must agree with the signature's count.
+    const hss_vectors::Signature &rfc = hss_vectors::kSignatures[0];
+    CHECK(rfc.name == "rfc8554_test_case_1");
+    auto pub = from_hex(rfc.public_key);
+    const auto msg = from_hex(rfc.message);
+    const auto sig = from_hex(rfc.signature);
+    pub[3] = std::byte{1}; // claims one level
+    CHECK(!HssVerify(pub, msg, sig));
+    pub[3] = std::byte{9}; // more than the RFC allows
+    CHECK(!HssVerify(pub, msg, sig));
+
+    // One level is an LMS key and signature with four bytes in front.
+    const hss_vectors::Signature &one = hss_vectors::kSignatures[1];
+    const auto pub1 = from_hex(one.public_key);
+    const auto sig1 = from_hex(one.signature);
+    CHECK(LmsVerify(std::span(pub1).subspan(4), from_hex(one.message), std::span(sig1).subspan(4)));
+}
+
+static void test_mldsa()
+{
+    std::puts("-- ML-DSA-87 (FIPS 204), as a master card's signature");
+    const auto pub = from_hex(mldsa_vectors::kPublicKey);
+    CHECK(pub.size() == kMlDsa87PublicSize);
+    const IssuerPublicKey key{CardSignatureScheme::MlDsa87, pub};
+    for (const mldsa_vectors::Signature &v : mldsa_vectors::kSignatures)
+    {
+        const auto msg = from_hex(v.message);
+        const auto sig = from_hex(v.signature);
+        CHECK(MlDsa87Verify(pub, msg, sig));
+        CHECK(VerifyCardSignature(key, msg, CardSignature{0, sig}));
+        CHECK(!VerifyCardSignature(key, msg, CardSignature{1, sig})); // ML-DSA has no number
+        auto m2 = msg;
+        m2.push_back(std::byte{0});
+        CHECK(!MlDsa87Verify(pub, m2, sig));
+        bool all_refused = true;
+        for (std::size_t i = 0; i < sig.size(); i += 211)
+        {
+            auto bad = sig;
+            bad[i] ^= std::byte{0x04};
+            all_refused &= !MlDsa87Verify(pub, msg, bad);
+        }
+        CHECK(all_refused);
+        auto bad_key = pub;
+        bad_key[1000] ^= std::byte{0x01};
+        CHECK(!MlDsa87Verify(bad_key, msg, sig));
+        CHECK(!MlDsa87Verify(std::span(pub).first(pub.size() - 1), msg, sig));
+        CHECK(!MlDsa87Verify(pub, msg, std::span(sig).first(sig.size() - 1)));
+        // The same bytes under the LMS or HSS scheme are no signature.
+        CHECK(!VerifyCardSignature(IssuerPublicKey{CardSignatureScheme::HssSha256, pub}, msg, CardSignature{0, sig}));
+    }
+    // The two messages' signatures are not interchangeable.
+    const auto m0 = from_hex(mldsa_vectors::kSignatures[0].message);
+    const auto s1 = from_hex(mldsa_vectors::kSignatures[1].signature);
+    CHECK(!MlDsa87Verify(pub, m0, s1));
+}
+
 int main()
 {
-    std::puts("=== test_lms: checking LMS hash-based signatures (RFC 8554) ===");
+    std::puts("=== test_lms: checking LMS and HSS (RFC 8554) and ML-DSA-87 signatures ===");
 
     const std::vector<Case> cases = all_cases();
     CHECK(cases.size() >= 10);
@@ -290,6 +396,8 @@ int main()
     test_refusals(cases);
     test_malformed(cases);
     test_card_signature(cases);
+    test_hss();
+    test_mldsa();
 
     std::printf("=== %d passed, %d failed ===\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

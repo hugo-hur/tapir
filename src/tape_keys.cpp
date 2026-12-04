@@ -163,6 +163,10 @@ namespace tapir::security
 
     bool VerifyGenesis(const TapeGenesis &genesis)
     {
+        // Only tapir's issuer applet keeps the session rules, and it signs with LMS.
+        // Other schemes are for master cards; a writer key in one is refused.
+        if (genesis.issuer.scheme != CardSignatureScheme::LmsSha256)
+            return false;
         const auto message = GenesisMessage(genesis.uuid, genesis.key_list_hash, TapeKeysHash(genesis.keys));
         return VerifyCardSignature(genesis.issuer, message, genesis.signature) &&
                VerifyIssuerCertificate(genesis.certificate, genesis.issuer, genesis.key_list_hash);

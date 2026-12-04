@@ -101,6 +101,15 @@ namespace tapir::security
         // width. A signature is the RFC's LMS signature over the message as it
         // is. tapir only checks these; nothing in tapir can make one.
         LmsSha256 = 2,
+        // A master card only (issuer certificates). HSS on SHA-256, 1 to 8 levels
+        // (lms.hpp): the key is u32(levels) ‖ the top LMS public key, the
+        // signature the RFC's HSS signature. The number beside it is the leaf's
+        // position across the levels. What PKCS#11 devices sign with CKM_HSS.
+        HssSha256 = 3,
+        // A master card only. ML-DSA-87 (FIPS 204), pure, empty context: the
+        // 2592-byte public key and 4627-byte signature. It has no signature
+        // number; the number beside it must be 0. PKCS#11 3.2 CKM_ML_DSA.
+        MlDsa87 = 4,
     };
 
     struct IssuerPublicKey
@@ -134,9 +143,9 @@ namespace tapir::security
     // So a certificate names one writer card and the one client key list that card
     // serves. A client trusts the fingerprints of one or more master cards
     // (trust.hpp) instead of every writer card. The master key is tagged with its
-    // scheme like any card key, so a master that signs some other way (a PKCS#11
-    // device with HSS or ML-DSA, say) needs one more case in VerifyCardSignature
-    // and no change to the format.
+    // scheme: tapir's applet in the master role signs with LMS, and a standard
+    // PKCS#11 device may be the master with HSS or ML-DSA-87. A writer card must
+    // be tapir's applet, so its key must be LMS (VerifyGenesis).
     std::vector<std::byte> IssuerCertMessage(const IssuerPublicKey &writer, const Hash &key_list_hash);
 
     struct IssuerCertificate
