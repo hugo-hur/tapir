@@ -132,7 +132,8 @@ namespace tapir
     // ONE signature of the card and adds the tape to its ledger. Throws AppendError
     // if the card has no keys or no key list, cannot sign, or the list holds a card
     // of a kind this build cannot wrap to.
-    std::string StartEncryptedTape(security::IssuerCard &card);
+    std::string StartEncryptedTape(security::IssuerCard &card,
+                                   security::Certification certification = security::Certification::Required);
 
     // Close an encrypted tape for good: verify the newest manifest, have the card
     // sign the closing statement, and return the final manifest as JSON, to be

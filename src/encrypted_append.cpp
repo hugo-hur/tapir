@@ -324,12 +324,12 @@ namespace tapir
         return ManifestToJson(manifest_);
     }
 
-    std::string StartEncryptedTape(IssuerCard &card)
+    std::string StartEncryptedTape(IssuerCard &card, Certification certification)
     {
         try
         {
             EncryptedManifest manifest;
-            manifest.genesis = StartTape(card);
+            manifest.genesis = StartTape(card, certification);
             return ManifestToJson(manifest);
         }
         catch (const CardError &e)

@@ -86,19 +86,29 @@ namespace tapir::security
         Hash key_list_hash{};
         TapeKeys keys;
         CardSignature signature; // over GenesisMessage(uuid, key_list_hash, TapeKeysHash(keys))
-        IssuerCertificate certificate; // a master card's, for `issuer` and `key_list_hash`
+        // A master card's certificate for `issuer` and `key_list_hash`. Absent on a
+        // tape whose writer card clients trust directly (trust.hpp, `writer` lines).
+        std::optional<IssuerCertificate> certificate;
     };
 
-    // Start a tape with the issuer card's current key list. The card must hold a
-    // certificate for itself and that list (CardError NotCertified if it has
-    // none, CryptoError if it does not fit); this is checked before any
-    // signature is spent. Verifies the card's signature before returning;
-    // throws CryptoError if it does not check out.
-    TapeGenesis StartTape(IssuerCard &issuer);
+    // Whether a tape may be started by a writer card no master card has certified.
+    enum class Certification
+    {
+        Required,     // the card must hold a fitting certificate (the default)
+        DirectTrust,  // a card without one starts tapes too; clients must list it by name
+    };
 
-    // The writer card's signature on the tape start, and that the certificate is
-    // a master's signature for that card and key list. Which masters to trust is
-    // the reader's choice: VerifyTrust (trust.hpp).
+    // Start a tape with the issuer card's current key list. A certificate the card
+    // holds must fit the card and that list (CryptoError otherwise); a card with
+    // none is refused (CardError NotCertified) unless `certification` is
+    // DirectTrust. Both are checked before any signature is spent. Verifies the
+    // card's signature before returning; throws CryptoError if it does not check out.
+    TapeGenesis StartTape(IssuerCard &issuer, Certification certification = Certification::Required);
+
+    // The writer card's signature on the tape start, and, if the tape carries
+    // one, that the certificate is a master's signature for that card and key
+    // list. Which master and writer cards to trust is the reader's choice:
+    // VerifyTrust (trust.hpp).
     [[nodiscard]] bool VerifyGenesis(const TapeGenesis &genesis);
 
     // The hash the first session continues from (its `prev`).

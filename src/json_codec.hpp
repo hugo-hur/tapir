@@ -191,6 +191,9 @@ namespace tapir::security
                     ok_ = false;
             }
 
+            // True if the object has `key`; a missing key is no error here.
+            bool Has(const char *key) const { return o_ && o_->contains(key); }
+
             const json *Find(const char *key) const
             {
                 if (!o_)
@@ -298,7 +301,7 @@ namespace tapir::security
                                  {"C", ToBase64(w.C)},
                                  {"E", ToBase64(w.E)},
                                  {"W", ToBase64(w.sealed)}});
-            return {
+            json out = {
                 {"scheme", kSchemeId},
                 {"volume_uuid", UuidToString(g.uuid)},
                 {"issuer", {{"scheme", static_cast<unsigned>(g.issuer.scheme)}, {"key", ToBase64(g.issuer.key)}}},
@@ -306,11 +309,12 @@ namespace tapir::security
                 {"tape_pub", {{"mlkem1024", ToBase64(g.keys.tape_pub.mlkem)}, {"p384", ToBase64(g.keys.tape_pub.p384)}}},
                 {"wraps", std::move(wraps)},
                 {"signature", SignatureJson(g.signature)},
-                {"issuer_cert",
-                 {{"master", {{"scheme", static_cast<unsigned>(g.certificate.master.scheme)},
-                              {"key", ToBase64(g.certificate.master.key)}}},
-                  {"signature", SignatureJson(g.certificate.signature)}}},
             };
+            if (g.certificate) // absent for a writer card that clients trust directly
+                out["issuer_cert"] = {{"master", {{"scheme", static_cast<unsigned>(g.certificate->master.scheme)},
+                                                  {"key", ToBase64(g.certificate->master.key)}}},
+                                      {"signature", SignatureJson(g.certificate->signature)}};
+            return out;
         }
 
         inline TapeGenesis GenesisFromFields(const Fields &f, bool &ok)
@@ -353,11 +357,16 @@ namespace tapir::security
                 }
 
             g.signature = SignatureFromJson(f.Object("signature"));
-            const Fields cert = f.Object("issuer_cert");
-            const Fields master = cert.Object("master");
-            g.certificate.master.scheme = static_cast<CardSignatureScheme>(master.Uint<std::uint8_t>("scheme"));
-            g.certificate.master.key = master.Base64Var("key", kMaxIssuerKey);
-            g.certificate.signature = SignatureFromJson(cert.Object("signature"));
+            if (f.Has("issuer_cert"))
+            {
+                const Fields cert = f.Object("issuer_cert");
+                const Fields master = cert.Object("master");
+                IssuerCertificate c;
+                c.master.scheme = static_cast<CardSignatureScheme>(master.Uint<std::uint8_t>("scheme"));
+                c.master.key = master.Base64Var("key", kMaxIssuerKey);
+                c.signature = SignatureFromJson(cert.Object("signature"));
+                g.certificate = std::move(c);
+            }
             return g;
         }
 

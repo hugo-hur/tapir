@@ -128,7 +128,7 @@ namespace tapir::security
         return Sha256Of(w.View());
     }
 
-    TapeGenesis StartTape(IssuerCard &issuer)
+    TapeGenesis StartTape(IssuerCard &issuer, Certification certification)
     {
         TapeGenesis genesis;
         genesis.issuer = issuer.PublicKey(); // first: a card without keys must fail before any work
@@ -139,14 +139,18 @@ namespace tapir::security
 
         genesis.key_list_hash = KeyListHash(key_list);
 
-        // The certificate first: a card no master vouches for must not spend a signature.
+        // The certificate first: a card no master vouches for must not spend a
+        // signature, unless the caller has chosen direct trust.
         const std::vector<std::byte> cert_bytes = issuer.Certificate();
-        if (cert_bytes.empty())
+        if (!cert_bytes.empty())
+        {
+            const std::optional<IssuerCertificate> cert = IssuerCertificateFromBytes(cert_bytes);
+            if (!cert || !VerifyIssuerCertificate(*cert, genesis.issuer, genesis.key_list_hash))
+                throw CryptoError("StartTape: the issuer card's certificate is not for this card and its key list");
+            genesis.certificate = *cert;
+        }
+        else if (certification != Certification::DirectTrust)
             throw CardError(CardStatus::NotCertified, "StartTape: no master card has certified this issuer card");
-        const std::optional<IssuerCertificate> cert = IssuerCertificateFromBytes(cert_bytes);
-        if (!cert || !VerifyIssuerCertificate(*cert, genesis.issuer, genesis.key_list_hash))
-            throw CryptoError("StartTape: the issuer card's certificate is not for this card and its key list");
-        genesis.certificate = *cert;
 
         genesis.keys = CreateTapeKeys(key_list);
 
@@ -169,7 +173,8 @@ namespace tapir::security
             return false;
         const auto message = GenesisMessage(genesis.uuid, genesis.key_list_hash, TapeKeysHash(genesis.keys));
         return VerifyCardSignature(genesis.issuer, message, genesis.signature) &&
-               VerifyIssuerCertificate(genesis.certificate, genesis.issuer, genesis.key_list_hash);
+               (!genesis.certificate ||
+                VerifyIssuerCertificate(*genesis.certificate, genesis.issuer, genesis.key_list_hash));
     }
 
     Hash GenesisHash(const TapeGenesis &genesis)

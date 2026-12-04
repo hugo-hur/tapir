@@ -65,13 +65,13 @@ namespace tapir::security
             const std::string_view word = line.substr(0, sp);
             const std::optional<Hash> hash =
                 sp == std::string_view::npos ? std::nullopt : HexHash(Trim(line.substr(sp)));
-            if (!hash || (word != "master" && word != "revoked"))
+            if (!hash || (word != "master" && word != "writer" && word != "revoked"))
             {
                 error = "line " + std::to_string(line_no) +
-                        ": expected 'master <fingerprint>' or 'revoked <fingerprint>' (64 hex digits)";
+                        ": expected 'master', 'writer' or 'revoked', then a fingerprint (64 hex digits)";
                 return std::nullopt;
             }
-            (word == "master" ? policy.masters : policy.revoked).push_back(*hash);
+            (word == "master" ? policy.masters : word == "writer" ? policy.writers : policy.revoked).push_back(*hash);
         }
         return policy;
     }
@@ -82,10 +82,12 @@ namespace tapir::security
         {
         case TrustStatus::Ok:
             return "the tape's writer card is certified by a trusted master card";
-        case TrustStatus::NoTrustedMaster:
-            return "no master card is trusted (the trust file names none)";
+        case TrustStatus::NothingTrusted:
+            return "no master card and no writer card is trusted (the trust file names none)";
         case TrustStatus::UntrustedMaster:
             return "the tape's writer card was certified by a master card that is not trusted";
+        case TrustStatus::UntrustedWriter:
+            return "the tape's writer card has no certificate and is not trusted directly";
         case TrustStatus::BadCertificate:
             return "the writer card's certificate does not fit this card and its key list";
         case TrustStatus::RevokedWriter:
@@ -98,13 +100,18 @@ namespace tapir::security
 
     TrustStatus VerifyTrust(const TapeGenesis &genesis, const TrustPolicy &policy)
     {
-        if (policy.masters.empty())
-            return TrustStatus::NoTrustedMaster;
-        if (!Contains(policy.masters, IssuerFingerprint(genesis.certificate.master)))
-            return TrustStatus::UntrustedMaster;
-        if (!VerifyIssuerCertificate(genesis.certificate, genesis.issuer, genesis.key_list_hash))
+        if (policy.masters.empty() && policy.writers.empty())
+            return TrustStatus::NothingTrusted;
+        // A certificate on the tape must be sound, whichever way the writer card is trusted.
+        if (genesis.certificate &&
+            !VerifyIssuerCertificate(*genesis.certificate, genesis.issuer, genesis.key_list_hash))
             return TrustStatus::BadCertificate;
-        if (Contains(policy.revoked, IssuerFingerprint(genesis.issuer)))
+        const Hash writer = IssuerFingerprint(genesis.issuer);
+        const bool via_master =
+            genesis.certificate && Contains(policy.masters, IssuerFingerprint(genesis.certificate->master));
+        if (!via_master && !Contains(policy.writers, writer))
+            return genesis.certificate ? TrustStatus::UntrustedMaster : TrustStatus::UntrustedWriter;
+        if (Contains(policy.revoked, writer))
             return TrustStatus::RevokedWriter;
         if (!VerifyGenesis(genesis))
             return TrustStatus::BadGenesis;

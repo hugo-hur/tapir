@@ -1086,7 +1086,8 @@ static void test_certificates(std::span<const OpeningKey> key_list)
     writer_b.Logout();
     const TapeGenesis tape_a = StartTape(writer_a);
     const TapeGenesis tape_b = StartTape(writer_b);
-    CHECK(tape_a.certificate.master == master_a.PublicKey() && tape_b.certificate.master == master_b.PublicKey());
+    CHECK(tape_a.certificate && tape_b.certificate && tape_a.certificate->master == master_a.PublicKey() &&
+          tape_b.certificate->master == master_b.PublicKey());
     CHECK(VerifyGenesis(tape_a) && VerifyGenesis(tape_b));
 
     const Hash fp_a = IssuerFingerprint(master_a.PublicKey());
@@ -1097,7 +1098,7 @@ static void test_certificates(std::span<const OpeningKey> key_list)
     TrustPolicy only_a{{fp_a}, {}};
     CHECK(VerifyTrust(tape_a, only_a) == TrustStatus::Ok);
     CHECK(VerifyTrust(tape_b, only_a) == TrustStatus::UntrustedMaster);
-    CHECK(VerifyTrust(tape_a, TrustPolicy{}) == TrustStatus::NoTrustedMaster);
+    CHECK(VerifyTrust(tape_a, TrustPolicy{}) == TrustStatus::NothingTrusted);
     TrustPolicy revoked{{fp_a, fp_b}, {IssuerFingerprint(writer_a.PublicKey())}};
     CHECK(VerifyTrust(tape_a, revoked) == TrustStatus::RevokedWriter);
     CHECK(VerifyTrust(tape_b, revoked) == TrustStatus::Ok);
@@ -1105,7 +1106,7 @@ static void test_certificates(std::span<const OpeningKey> key_list)
     // Tampering: each is caught, and by the right check.
     {
         TapeGenesis g = tape_a;
-        g.certificate.signature.bytes[100] ^= std::byte{0x01};
+        g.certificate->signature.bytes[100] ^= std::byte{0x01};
         CHECK(VerifyTrust(g, both) == TrustStatus::BadCertificate && !VerifyGenesis(g));
         g = tape_b;
         g.certificate = tape_a.certificate; // master A's certificate is for writer A, not writer B
@@ -1129,9 +1130,12 @@ static void test_certificates(std::span<const OpeningKey> key_list)
         const auto at = json.find("\"issuer_cert\"");
         CHECK(at != std::string::npos);
         json.replace(at, 13, "\"issuer_cerT\"");
-        CHECK(!GenesisFromJson(json));
-        CHECK(IssuerCertificateFromBytes(IssuerCertificateBytes(tape_b.certificate)) == tape_b.certificate);
-        auto cut = IssuerCertificateBytes(tape_b.certificate);
+        // The field is optional (direct trust), so a tape stripped of its
+        // certificate parses, but a client trusting only masters refuses it.
+        const auto stripped = GenesisFromJson(json);
+        CHECK(stripped && !stripped->certificate && VerifyTrust(*stripped, both) == TrustStatus::UntrustedWriter);
+        CHECK(IssuerCertificateFromBytes(IssuerCertificateBytes(*tape_b.certificate)) == tape_b.certificate);
+        auto cut = IssuerCertificateBytes(*tape_b.certificate);
         cut.pop_back();
         CHECK(!IssuerCertificateFromBytes(cut));
         CHECK(!IssuerCertificateFromBytes({}));
@@ -1224,7 +1228,7 @@ static void test_master_schemes(std::span<const OpeningKey> key_list)
     writer_h.LoadCertificate(IssuerCertificateBytes(hss_cert));
     writer_h.Logout();
     const TapeGenesis tape_h = StartTape(writer_h);
-    CHECK(tape_h.certificate.master.scheme == CardSignatureScheme::HssSha256);
+    CHECK(tape_h.certificate && tape_h.certificate->master.scheme == CardSignatureScheme::HssSha256);
     const Hash fp_hss = IssuerFingerprint(hss_cert.master);
     CHECK(VerifyTrust(tape_h, TrustPolicy{{fp_hss}, {}}) == TrustStatus::Ok);
     // The same tree under its LMS fingerprint is another master: the scheme is part of what is trusted.
@@ -1234,7 +1238,7 @@ static void test_master_schemes(std::span<const OpeningKey> key_list)
         const auto back = GenesisFromJson(GenesisToJson(tape_h));
         CHECK(back && VerifyTrust(*back, TrustPolicy{{fp_hss}, {}}) == TrustStatus::Ok);
         TapeGenesis g = tape_h;
-        g.certificate.signature.number += 1; // the number beside an HSS signature must be its own
+        g.certificate->signature.number += 1; // the number beside an HSS signature must be its own
         CHECK(VerifyTrust(g, TrustPolicy{{fp_hss}, {}}) == TrustStatus::BadCertificate);
     }
 
@@ -1256,10 +1260,10 @@ static void test_master_schemes(std::span<const OpeningKey> key_list)
         CHECK(back && back->certificate == tape_d.certificate &&
               VerifyTrust(*back, TrustPolicy{{fp_dsa}, {}}) == TrustStatus::Ok);
         TapeGenesis g = tape_d;
-        g.certificate.signature.bytes[3000] ^= std::byte{0x01};
+        g.certificate->signature.bytes[3000] ^= std::byte{0x01};
         CHECK(VerifyTrust(g, TrustPolicy{{fp_dsa}, {}}) == TrustStatus::BadCertificate);
         g = tape_d;
-        g.certificate.signature.number = 7;
+        g.certificate->signature.number = 7;
         CHECK(VerifyTrust(g, TrustPolicy{{fp_dsa}, {}}) == TrustStatus::BadCertificate);
     }
 
@@ -1274,11 +1278,100 @@ static void test_master_schemes(std::span<const OpeningKey> key_list)
         g.issuer = IssuerPublicKey{CardSignatureScheme::HssSha256, with_u32_prefix(1, tape_h.issuer.key)};
         g.signature = CardSignature{tape_h.signature.number, with_u32_prefix(0, tape_h.signature.bytes)};
         g.certificate = mldsa.Certify(g.issuer, g.key_list_hash);
-        CHECK(VerifyIssuerCertificate(g.certificate, g.issuer, g.key_list_hash));
+        CHECK(VerifyIssuerCertificate(*g.certificate, g.issuer, g.key_list_hash));
         CHECK(VerifyCardSignature(g.issuer,
                                   GenesisMessage(g.uuid, g.key_list_hash, TapeKeysHash(g.keys)), g.signature));
         CHECK(!VerifyGenesis(g));
         CHECK(VerifyTrust(g, all) == TrustStatus::BadGenesis);
+    }
+}
+
+static void test_direct_trust(std::span<const OpeningKey> key_list)
+{
+    std::puts("-- direct trust: a single writer card, no master card; clients list the writer card itself");
+    using tapir::security::testing::TestMaster;
+
+    // A writer card with no certificate.
+    SimIssuerCard lone(kAdminPin, 8);
+    lone.Login(kAdminPin);
+    lone.GenerateKeys();
+    lone.LoadKeyList(key_list);
+    lone.Logout();
+    CHECK_CARD_ERROR(StartTape(lone), CardStatus::NotCertified); // the default still requires one
+    CHECK(lone.Remaining() == 8);
+    const TapeGenesis tape = StartTape(lone, Certification::DirectTrust);
+    CHECK(!tape.certificate);
+    CHECK(VerifyGenesis(tape));
+
+    // Its tape start goes through JSON without an issuer_cert field.
+    {
+        const std::string json = GenesisToJson(tape);
+        CHECK(json.find("issuer_cert") == std::string::npos);
+        const auto back = GenesisFromJson(json);
+        CHECK(back && !back->certificate && VerifyGenesis(*back));
+    }
+
+    const Hash fp_lone = IssuerFingerprint(lone.PublicKey());
+    const Hash fp_master = IssuerFingerprint(TestMaster().PublicKey());
+    CHECK(VerifyTrust(tape, TrustPolicy{{}, {}, {fp_lone}}) == TrustStatus::Ok);
+    CHECK(VerifyTrust(tape, TrustPolicy{{fp_master}, {}, {}}) == TrustStatus::UntrustedWriter);
+    CHECK(VerifyTrust(tape, TrustPolicy{}) == TrustStatus::NothingTrusted);
+    CHECK(VerifyTrust(tape, TrustPolicy{{}, {fp_lone}, {fp_lone}}) == TrustStatus::RevokedWriter);
+    {
+        TapeGenesis g = tape;
+        g.signature.bytes[200] ^= std::byte{0x01};
+        CHECK(VerifyTrust(g, TrustPolicy{{}, {}, {fp_lone}}) == TrustStatus::BadGenesis);
+        g = tape;
+        g.key_list_hash[0] ^= std::byte{0x01}; // nothing to vouch for the list but the writer card's signature
+        CHECK(VerifyTrust(g, TrustPolicy{{}, {}, {fp_lone}}) == TrustStatus::BadGenesis);
+    }
+
+    // A certified card started with DirectTrust still carries its certificate, and
+    // a client may trust it through the master, directly, or both.
+    SimIssuerCard certified = make_issuer(key_list, 8);
+    const TapeGenesis tape_c = StartTape(certified, Certification::DirectTrust);
+    CHECK(tape_c.certificate.has_value());
+    const Hash fp_certified = IssuerFingerprint(certified.PublicKey());
+    CHECK(VerifyTrust(tape_c, TrustPolicy{{fp_master}, {}, {}}) == TrustStatus::Ok);
+    CHECK(VerifyTrust(tape_c, TrustPolicy{{}, {}, {fp_certified}}) == TrustStatus::Ok);
+    CHECK(VerifyTrust(tape_c, TrustPolicy{{}, {}, {fp_lone}}) == TrustStatus::UntrustedMaster);
+    // Revocation wins over both ways of trusting.
+    CHECK(VerifyTrust(tape_c, TrustPolicy{{fp_master}, {fp_certified}, {fp_certified}}) == TrustStatus::RevokedWriter);
+    // A broken certificate is refused even for a writer card trusted directly.
+    {
+        TapeGenesis g = tape_c;
+        g.certificate->signature.bytes[100] ^= std::byte{0x01};
+        CHECK(VerifyTrust(g, TrustPolicy{{}, {}, {fp_certified}}) == TrustStatus::BadCertificate);
+        CHECK(!VerifyGenesis(g));
+    }
+    // Dropping the certificate from a certified tape: then only a direct listing trusts it.
+    {
+        TapeGenesis g = tape_c;
+        g.certificate.reset();
+        CHECK(VerifyTrust(g, TrustPolicy{{fp_master}, {}, {}}) == TrustStatus::UntrustedWriter);
+    }
+
+    // One client, both kinds: a master and a directly trusted writer card.
+    const TrustPolicy mixed{{fp_master}, {}, {fp_lone}};
+    CHECK(VerifyTrust(tape, mixed) == TrustStatus::Ok && VerifyTrust(tape_c, mixed) == TrustStatus::Ok);
+
+    // The trust file's writer lines.
+    {
+        std::string error;
+        const auto policy = ParseTrustFile("master " + hex_of(fp_master) + "\nwriter " + hex_of(fp_lone) + "\n", error);
+        CHECK(policy && policy->masters.size() == 1 && policy->writers.size() == 1 && policy->revoked.empty());
+        CHECK(policy && VerifyTrust(tape, *policy) == TrustStatus::Ok && VerifyTrust(tape_c, *policy) == TrustStatus::Ok);
+        const auto only_writer = ParseTrustFile("writer " + hex_of(fp_lone) + "\n", error);
+        CHECK(only_writer && VerifyTrust(tape, *only_writer) == TrustStatus::Ok);
+        CHECK(!ParseTrustFile("writers " + hex_of(fp_lone) + "\n", error));
+    }
+
+    // The whole chain of a direct-trust tape verifies like any other.
+    {
+        const Hash prev = GenesisHash(tape);
+        CHECK(lone.Remaining() == 7);
+        const WriteSession s = BeginWriteSession(lone, tape, prev, 1, kBf);
+        CHECK(VerifySessionStart(tape, s.record, 1, kBf));
     }
 }
 
@@ -1307,6 +1400,7 @@ int main()
     test_statement_links(key_list);
     test_certificates(key_list);
     test_master_schemes(key_list);
+    test_direct_trust(key_list);
     test_opening_card_rules();
 
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
