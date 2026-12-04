@@ -186,6 +186,15 @@ namespace tapir::security
     std::vector<std::byte> StatementMessage(const TapeUuid &uuid, std::uint64_t generation,
                                             const Hash &statement_hash);
 
+    // The hash of a session's statement:
+    //   SHA-256("tapir/v2/statement-hash" ‖ 0 ‖ uuid ‖ u64(generation) ‖ prev ‖ body_hash),
+    // where `body_hash` covers every other field of the statement
+    // (StatementBodyHash in tape_format.hpp). The issuer card computes it itself
+    // when a session ends, with `prev` taken from its own record of that session,
+    // so a statement it signs always names its true session number and the
+    // statement the card had as the tape's newest when the session began.
+    Hash StatementHashOf(const TapeUuid &uuid, std::uint64_t generation, const Hash &prev, const Hash &body_hash);
+
     // Tape closed: "tapir/v2/final" ‖ uuid ‖ hash of the last statement.
     std::vector<std::byte> FinalMessage(const TapeUuid &uuid, const Hash &final_hash);
 
@@ -253,11 +262,16 @@ namespace tapir::security
         };
         virtual SessionGrant BeginSession(const TapeUuid &uuid, const Hash &prev, const Hash &fields_hash) = 0;
 
-        // End the open session: the card signs StatementMessage and from then on
-        // holds `statement_hash` as the tape's newest. Once per session;
-        // NoOpenSession if `generation` is not the session that is open.
+        // End the open session. The writer hands over only `body_hash`, the hash of
+        // what the session wrote; the card computes the statement's hash itself,
+        // StatementHashOf(uuid, generation, the prev this session began with,
+        // body_hash), signs StatementMessage over it and from then on holds it as
+        // the tape's newest. So the writer cannot make the card sign, or later
+        // continue from, the hash of an older statement or of one that skips
+        // sessions. Once per session; NoOpenSession if `generation` is not the
+        // session that is open.
         virtual CardSignature EndSession(const TapeUuid &uuid, std::uint64_t generation,
-                                         const Hash &statement_hash) = 0;
+                                         const Hash &body_hash) = 0;
 
         // Close a tape for good: signs FinalMessage and refuses further sessions.
         // `final_hash` must be the tape's newest (or one step back, as for
@@ -344,7 +358,7 @@ namespace tapir::security
         SecureBytes<kKeySize> NameKey(const TapeUuid &uuid) override;
         NewTapeResult NewTape(const Hash &tape_keys_hash) override;
         SessionGrant BeginSession(const TapeUuid &uuid, const Hash &prev, const Hash &fields_hash) override;
-        CardSignature EndSession(const TapeUuid &uuid, std::uint64_t generation, const Hash &statement_hash) override;
+        CardSignature EndSession(const TapeUuid &uuid, std::uint64_t generation, const Hash &body_hash) override;
         CardSignature Finish(const TapeUuid &uuid, const Hash &final_hash) override;
 
         void Login(std::string_view admin_pin) override;

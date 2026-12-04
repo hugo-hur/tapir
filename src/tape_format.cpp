@@ -6,6 +6,7 @@
 #include "byte_writer.hpp"
 #include "json_codec.hpp"
 #include "security.hpp"
+#include "tape.hpp"
 
 #include <algorithm>
 #include <concepts>
@@ -297,6 +298,11 @@ namespace tapir::security
         return header;
     }
 
+    // The tape layer recognises an encrypted tape's data file by this line's start,
+    // without the encryption code (tape.hpp).
+    static_assert(kEncryptedDataMagic.size() == kHeaderMagic.size() + 1 &&
+                  kEncryptedDataMagic.starts_with(kHeaderMagic) && kEncryptedDataMagic.back() == ' ');
+
     std::vector<std::byte> EncodeHeader(const SessionHeader &header)
     {
         const std::size_t block = BlockBytes(header.block_factor);
@@ -382,16 +388,21 @@ namespace tapir::security
 
     // ── statement ────────────────────────────────────────────────────────────────
 
-    std::vector<std::byte> StatementBytes(const Statement &s)
+    std::vector<std::byte> StatementBodyBytes(const Statement &s)
     {
-        ByteWriter w(320);
-        w.Label("tapir/v2/session").Bytes(s.uuid).U64(s.generation).U32(s.data_tape_file).U32(s.block_factor);
-        w.U64(s.block_count).Bytes(s.encapsulation_hash).Bytes(s.root).Bytes(s.entries_hash).Bytes(s.tags_hash);
-        w.Bytes(s.genesis_hash).U64(static_cast<std::uint64_t>(s.claimed_time)).Bytes(s.prev);
+        ByteWriter w(256);
+        w.Label("tapir/v2/statement-body").U32(s.data_tape_file).U32(s.block_factor).U64(s.block_count);
+        w.Bytes(s.encapsulation_hash).Bytes(s.root).Bytes(s.entries_hash).Bytes(s.tags_hash);
+        w.Bytes(s.genesis_hash).U64(static_cast<std::uint64_t>(s.claimed_time));
         return w.Take();
     }
 
-    Hash StatementHash(const Statement &statement) { return Sha256Of(StatementBytes(statement)); }
+    Hash StatementBodyHash(const Statement &statement) { return Sha256Of(StatementBodyBytes(statement)); }
+
+    Hash StatementHash(const Statement &statement)
+    {
+        return StatementHashOf(statement.uuid, statement.generation, statement.prev, StatementBodyHash(statement));
+    }
 
     // ── the chain ────────────────────────────────────────────────────────────────
 
@@ -419,8 +430,28 @@ namespace tapir::security
             tip = StatementHash(s);
         }
 
-        // The one signature that makes the links mean something.
+        // Every session was started by the card as its statement says: this
+        // number, continuing from this prev, as this tape file with this blocking
+        // factor and this encapsulation. The card numbers its signatures, and
+        // each session starts after the one before it has ended.
         std::uint32_t last_number = chain.genesis.signature.number;
+        if (chain.start_signatures.size() != chain.statements.size())
+            return ChainResult{ChainStatus::MissingSignature,
+                               std::min(chain.start_signatures.size(), chain.statements.size())};
+        for (std::size_t i = 0; i < chain.statements.size(); ++i)
+        {
+            const Statement &s = chain.statements[i];
+            const CardSignature &start = chain.start_signatures[i];
+            const Hash fields = SessionFieldsHash(s.data_tape_file, s.block_factor, s.encapsulation_hash, genesis_hash);
+            if (!VerifyCardSignature(chain.genesis.issuer, SessionStartMessage(uuid, s.generation, s.prev, fields),
+                                     start))
+                return ChainResult{ChainStatus::BadStartSignature, i};
+            if (start.number <= last_number)
+                return ChainResult{ChainStatus::BadSignatureOrder, i};
+            last_number = start.number;
+        }
+
+        // The signature that makes the links mean something.
         if (!chain.statements.empty())
         {
             const std::size_t i = chain.statements.size() - 1;

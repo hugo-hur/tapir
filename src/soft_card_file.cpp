@@ -142,9 +142,9 @@ namespace tapir::security
                 return Saved([&] { return card_.BeginSession(uuid, prev, fields_hash); });
             }
             CardSignature EndSession(const TapeUuid &uuid, std::uint64_t generation,
-                                     const Hash &statement_hash) override
+                                     const Hash &body_hash) override
             {
-                return Saved([&] { return card_.EndSession(uuid, generation, statement_hash); });
+                return Saved([&] { return card_.EndSession(uuid, generation, body_hash); });
             }
             CardSignature Finish(const TapeUuid &uuid, const Hash &final_hash) override
             {

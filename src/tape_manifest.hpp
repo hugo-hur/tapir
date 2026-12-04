@@ -96,6 +96,7 @@ namespace tapir::security
     struct SessionGroup
     {
         Statement statement;
+        CardSignature start_signature;                   // the card's signature on the session's start
         std::uint32_t manifest_tape_file = 0;            // where this session's own manifest lies
         std::array<std::byte, kMlKemCiphertextSize> C{}; // the session's encapsulation to the tape key,
         std::array<std::byte, kP384PublicSize> E{};      //   needed to open its file list
@@ -135,8 +136,8 @@ namespace tapir::security
                                     SessionGroup group, CardSignature statement_signature);
 
     // The session record of a group in the form OpenSession() takes, for deriving
-    // the keys of that session. It carries no start signature: that one lives
-    // in the header of the session's data file.
+    // the keys of that session. Its start signature is the group's copy; the
+    // header of the session's data file holds the same one.
     SessionRecord SessionRecordOf(const SessionGroup &group);
 
     // The manifest's history in the form VerifyChain() checks.

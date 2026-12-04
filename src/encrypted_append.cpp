@@ -35,6 +35,7 @@ namespace tapir
             case ChainStatus::BadOrder: return "the session numbers do not increase";
             case ChainStatus::MissingSignature: return "the signature on the newest session is missing";
             case ChainStatus::BadStatementSignature: return "the issuer card did not sign the newest session";
+            case ChainStatus::BadStartSignature: return "the issuer card did not start a session as its statement says";
             case ChainStatus::BadSignatureOrder: return "the card's signature numbers are out of order";
             case ChainStatus::BadFinal: return "the closing signature does not verify";
             }
@@ -310,7 +311,7 @@ namespace tapir
         CardSignature signature;
         try
         {
-            signature = EndWriteSession(card_, session, StatementHash(group.statement));
+            signature = EndWriteSession(card_, session, StatementBodyHash(group.statement));
         }
         catch (const CardError &e)
         {

@@ -156,6 +156,13 @@ namespace tapir::security
         return w.Take();
     }
 
+    Hash StatementHashOf(const TapeUuid &uuid, std::uint64_t generation, const Hash &prev, const Hash &body_hash)
+    {
+        ByteWriter w;
+        w.Label("tapir/v2/statement-hash").Bytes(uuid).U64(generation).Bytes(prev).Bytes(body_hash);
+        return Sha256Of(w.View());
+    }
+
     std::vector<std::byte> FinalMessage(const TapeUuid &uuid, const Hash &final_hash)
     {
         ByteWriter w;
@@ -345,13 +352,16 @@ namespace tapir::security
         return SessionGrant{generation, std::move(start), NameKey(uuid)};
     }
 
-    CardSignature SoftIssuerCard::EndSession(const TapeUuid &uuid, std::uint64_t generation,
-                                             const Hash &statement_hash)
+    CardSignature SoftIssuerCard::EndSession(const TapeUuid &uuid, std::uint64_t generation, const Hash &body_hash)
     {
         TapeState &tape = RequireOpenTape(uuid);
         if (generation == 0 || tape.open != generation)
             throw CardError(CardStatus::NoOpenSession, "issuer card: that session is not open");
 
+        // While a session is open, the tape's newest is the `prev` it began with:
+        // BeginSession set it, and nothing changes it before the session ends or
+        // is abandoned. The card builds the link to it itself.
+        const Hash statement_hash = StatementHashOf(uuid, generation, tape.newest, body_hash);
         CardSignature sig = Sign(StatementMessage(uuid, generation, statement_hash));
         tape.open = 0;
         tape.before = tape.newest;

@@ -461,6 +461,143 @@ namespace tapir
         return ok;
     }
 
+    // ── finding the newest index ──────────────────────────────────────────────────
+
+    TapeFileKind classify_tape_file_start(std::string_view head)
+    {
+        if (head.empty())
+            return TapeFileKind::Empty;
+        if (head.starts_with(kEncryptedDataMagic))
+            return TapeFileKind::EncryptedData;
+        ArchiveReadPtr a(archive_read_new());
+        archive_read_support_filter_all(a.get());
+        archive_read_support_format_all(a.get());
+        if (archive_read_open_memory(a.get(), head.data(), head.size()) != ARCHIVE_OK)
+            return TapeFileKind::Unreadable;
+        struct archive_entry *e = nullptr;
+        if (archive_read_next_header(a.get(), &e) != ARCHIVE_OK)
+            return TapeFileKind::Unreadable;
+        const char *p = archive_entry_pathname_utf8(e);
+        if (!p)
+            p = archive_entry_pathname(e);
+        if (!p || std::string_view(p) != "manifest.json")
+            return TapeFileKind::OtherData;
+        return tar_entry_has_tapir_magic(e) ? TapeFileKind::Manifest : TapeFileKind::LegacyManifest;
+    }
+
+    ManifestSearch search_manifest_backwards(
+        int tape_files, const std::function<TapeFileKind(int tape_file, std::string &manifest)> &probe)
+    {
+        ManifestSearch s;
+        s.tape_files = tape_files;
+        for (int f = tape_files - 1; f >= 0; --f)
+        {
+            std::string manifest;
+            const TapeFileKind kind = probe(f, manifest);
+            switch (kind)
+            {
+            case TapeFileKind::Manifest:
+                s.result = ManifestSearch::Result::Found;
+                s.tape_file = f;
+                s.manifest = std::move(manifest);
+                return s;
+            case TapeFileKind::EncryptedData:
+                s.encrypted_data_seen = true;
+                [[fallthrough]];
+            case TapeFileKind::Empty:
+            case TapeFileKind::OtherData:
+                s.passed_over.push_back(f); // certainly not an index: look further back
+                break;
+            case TapeFileKind::LegacyManifest:
+            case TapeFileKind::Unreadable:
+                // Possibly an index. Stepping over it could load an older one and
+                // so drop what this one holds; starting fresh could hide it all.
+                s.result = ManifestSearch::Result::Blocked;
+                s.tape_file = f;
+                s.blocking_kind = kind;
+                return s;
+            }
+        }
+        s.result = ManifestSearch::Result::NoIndex;
+        return s;
+    }
+
+    TapeFileKind Tape::probe_tape_file(int tape_file, std::string &manifest)
+    {
+        // Enough of the file to read its first header, even behind a pax header
+        // and a small block size.
+        constexpr std::size_t kProbeBytes = 64 * 1024;
+        if (!position_data(tape_file))
+            return TapeFileKind::Unreadable;
+        std::string head;
+        bool read_error = false;
+        bool at_filemark = false;
+        {
+            Fd fd(::open(dev_.c_str(), O_RDONLY));
+            if (!fd.valid())
+                return TapeFileKind::Unreadable;
+            std::vector<char> buf(1u << 22); // 4 MiB: larger than any expected tape block
+            while (head.size() < kProbeBytes)
+            {
+                const ssize_t n = ::read(fd.get(), buf.data(), buf.size());
+                if (n < 0)
+                {
+                    read_error = true;
+                    break;
+                }
+                if (n == 0)
+                {
+                    at_filemark = true;
+                    break;
+                }
+                head.append(buf.data(), static_cast<std::size_t>(n));
+            }
+        }
+        // Learn where the reads left the tape. If still inside this tape file, step
+        // to the start of the next one: plan_seek assumes the start of a file.
+        if (file_number() == tape_file && !at_filemark && !fsf(1))
+            current_file_ = -1;
+        if (read_error && head.empty())
+            return TapeFileKind::Unreadable;
+
+        const TapeFileKind kind = classify_tape_file_start(head);
+        if (verbose_)
+            std::fprintf(stderr, "  tape: file %d starts as %d\n", tape_file, static_cast<int>(kind));
+        if (kind != TapeFileKind::Manifest)
+            return kind;
+        // The first header says index; it counts as one only if it reads whole.
+        if (!read_manifest_at(tape_file, manifest))
+            return TapeFileKind::Unreadable;
+        return TapeFileKind::Manifest;
+    }
+
+    ManifestSearch Tape::find_latest_manifest()
+    {
+        ManifestSearch s;
+        if (!eod())
+            return s;
+        const int n = file_number();
+        if (n < 0)
+            return s;
+        s.tape_files = n;
+        if (n == 0)
+        {
+            s.result = ManifestSearch::Result::NoIndex;
+            return s;
+        }
+        // The usual case costs no more than before: the last tape file is the index.
+        if (read_latest_manifest(s.manifest))
+        {
+            s.result = ManifestSearch::Result::Found;
+            s.tape_file = n - 1;
+            return s;
+        }
+        s.manifest.clear();
+        if (verbose_)
+            std::fprintf(stderr, "  tape: the last tape file is not a readable index; looking further back\n");
+        return search_manifest_backwards(n, [this](int f, std::string &out) { return probe_tape_file(f, out); });
+    }
+
     bool Tape::read_member(int tape_file, int block_factor, int64_t block_num, int64_t block_offset,
                            const std::string &member, Fd &out_fd, uint64_t &out_size,
                            int64_t *out_block, int64_t *out_offset)

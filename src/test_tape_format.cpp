@@ -424,7 +424,7 @@ static void test_hash_tree()
 
 static void test_statement_bytes()
 {
-    std::puts("-- statement: fixed binary form, every field counts");
+    std::puts("-- statement: fixed binary form, every field counts; the card adds tape, number and prev");
     Statement s;
     s.uuid.fill(std::byte{0x11});
     s.generation = 7;
@@ -439,11 +439,20 @@ static void test_statement_bytes()
     s.claimed_time = 1796212800; // 2026-12-02 12:00:00 UTC
     s.prev = hash_of("prev");
 
-    const auto bytes = StatementBytes(s);
-    const std::string_view label = "tapir/v2/session";
-    CHECK(bytes.size() == label.size() + 1 + 16 + 8 + 4 + 4 + 8 + 5 * 32 + 8 + 32);
-    CHECK(bytes[label.size()] == std::byte{0} && bytes[label.size() + 1] == std::byte{0x11});
-    CHECK(StatementHash(s) == Sha256Of(bytes));
+    const auto bytes = StatementBodyBytes(s);
+    const std::string_view label = "tapir/v2/statement-body";
+    CHECK(bytes.size() == label.size() + 1 + 4 + 4 + 8 + 5 * 32 + 8);
+    CHECK(bytes[label.size()] == std::byte{0} && bytes[label.size() + 4] == std::byte{13});
+    CHECK(StatementBodyHash(s) == Sha256Of(bytes));
+    CHECK(StatementHash(s) == StatementHashOf(s.uuid, s.generation, s.prev, StatementBodyHash(s)));
+    // The body leaves out exactly what the card fills in from its own record.
+    {
+        Statement t = s;
+        t.uuid[0] ^= std::byte{1};
+        t.generation += 1;
+        t.prev[0] ^= std::byte{1};
+        CHECK(StatementBodyHash(t) == StatementBodyHash(s));
+    }
 
     const Hash h = StatementHash(s);
     const auto differs = [&](auto &&change) {
@@ -615,13 +624,15 @@ static void test_tape()
     // ·· statements and the chain ··
     std::puts("-- chain: one signature on the newest statement covers the tape");
     const Statement st1 = make_statement(genesis, s1, header1, file1, 1796212800);
-    const CardSignature sig1 = EndWriteSession(issuer, s1, StatementHash(st1));
+    const CardSignature sig1 = EndWriteSession(issuer, s1, StatementBodyHash(st1));
 
     TapeChain chain; // as the manifest after session 1 would hold it
     chain.genesis = genesis;
     CHECK(VerifyChain(chain).status == ChainStatus::Ok); // a freshly started tape
     chain.statements = {st1};
-    CHECK(VerifyChain(chain).status == ChainStatus::MissingSignature);
+    CHECK(VerifyChain(chain).status == ChainStatus::MissingSignature); // no start signature, no statement signature
+    chain.start_signatures = {s1.record.start_signature};
+    CHECK(VerifyChain(chain).status == ChainStatus::MissingSignature); // no statement signature
     chain.newest_signature = sig1;
     CHECK(VerifyChain(chain).status == ChainStatus::Ok);
 
@@ -632,10 +643,11 @@ static void test_tape()
     const DataFile file2 = write_data_file(header2, s2, tar2);
     CHECK(file2.blocks.size() == file2.header_blocks + 1);
     const Statement st2 = make_statement(genesis, s2, header2, file2, 1796299200);
-    const CardSignature sig2 = EndWriteSession(issuer, s2, StatementHash(st2));
+    const CardSignature sig2 = EndWriteSession(issuer, s2, StatementBodyHash(st2));
 
     TapeChain chain2 = chain; // the manifest after session 2
     chain2.statements = {st1, st2};
+    chain2.start_signatures = {s1.record.start_signature, s2.record.start_signature};
     chain2.newest_signature = sig2;
     CHECK(VerifyChain(chain2).status == ChainStatus::Ok);
     CHECK(static_cast<bool>(VerifyChain(chain2)));
@@ -666,6 +678,7 @@ static void test_tape()
         // The newest session cut off but its signature kept: that is no signature on statement 1.
         c = chain2;
         c.statements = {st1};
+        c.start_signatures = {s1.record.start_signature};
         CHECK(verdict(c).status == ChainStatus::BadStatementSignature && verdict(c).statement == 0);
         // Session 1's signature under two statements, or no signature at all.
         c = chain2;
@@ -681,10 +694,29 @@ static void test_tape()
         c = chain2;
         c.newest_signature = genesis.signature;
         CHECK(verdict(c).status == ChainStatus::BadStatementSignature);
-        // The statement names another session number than the card signed for.
+        // The statement names another session number than the card started and signed.
         c = chain2;
         c.statements[1].generation = 7;
-        CHECK(verdict(c).status == ChainStatus::BadStatementSignature);
+        CHECK(verdict(c).status == ChainStatus::BadStartSignature && verdict(c).statement == 1);
+        // Every session's start signature is checked against its statement.
+        c = chain2;
+        c.start_signatures.pop_back();
+        CHECK(verdict(c).status == ChainStatus::MissingSignature && verdict(c).statement == 1);
+        c = chain2;
+        std::swap(c.start_signatures[0], c.start_signatures[1]);
+        CHECK(verdict(c).status == ChainStatus::BadStartSignature && verdict(c).statement == 0);
+        c = chain2;
+        c.start_signatures[1] = sig1; // a statement signature is no start signature
+        CHECK(verdict(c).status == ChainStatus::BadStartSignature && verdict(c).statement == 1);
+        c = chain2;
+        c.statements[1].data_tape_file += 1; // not the tape file the session was started for
+        CHECK(verdict(c).status == ChainStatus::BadStartSignature && verdict(c).statement == 1);
+        c = chain2;
+        c.statements[1].block_factor += 1;
+        CHECK(verdict(c).status == ChainStatus::BadStartSignature && verdict(c).statement == 1);
+        c = chain2;
+        c.statements[1].encapsulation_hash[0] ^= std::byte{0x01}; // not the session's encapsulation
+        CHECK(verdict(c).status == ChainStatus::BadStartSignature && verdict(c).statement == 1);
         // A statement of another tape, or built on another tape start.
         c = chain2;
         c.statements[0].uuid[0] ^= std::byte{0x01};
@@ -702,7 +734,27 @@ static void test_tape()
         CHECK(verdict(c).status == ChainStatus::BadGenesis);
     }
 
-    // ·· finish ··
+    {
+        // Skipping a session (security review 2026-12-03): a statement that claims
+        // to follow statement 1, signed by the card in a session it started from
+        // statement 2. The card linked its signature to statement 2, and the
+        // session's start signature says statement 2 as well.
+        WriteSession s3 = BeginWriteSession(issuer, genesis, StatementHash(st2), 4, bf);
+        Statement forged = st2;
+        forged.generation = s3.record.generation;
+        forged.prev = StatementHash(st1);
+        forged.data_tape_file = 4;
+        forged.encapsulation_hash = EncapsulationHash(s3.record);
+        const CardSignature sig3 = issuer.EndSession(genesis.uuid, s3.record.generation, StatementBodyHash(forged));
+        TapeChain c = chain2;
+        c.statements = {st1, forged};
+        c.start_signatures = {s1.record.start_signature, s3.record.start_signature};
+        c.newest_signature = sig3;
+        CHECK(verdict(c).status == ChainStatus::BadStartSignature && verdict(c).statement == 1);
+        CHECK(!VerifyStatementSignature(genesis.issuer, genesis.uuid, forged.generation, StatementHash(forged), sig3));
+    }
+
+    // ·· finish ·· (one step back: the card still accepts statement 2)
     const CardSignature final_sig = issuer.Finish(genesis.uuid, StatementHash(st2));
     chain2.final_signature = final_sig;
     CHECK(VerifyChain(chain2).status == ChainStatus::Ok);

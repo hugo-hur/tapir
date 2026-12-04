@@ -31,6 +31,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -38,6 +39,60 @@ struct mtget; // <sys/mtio.h> — forward-declared to keep it out of this header
 
 namespace tapir
 {
+    // ── finding the newest index ──────────────────────────────────────────────────
+    //
+    // The newest index is normally the last tape file. A run that stopped half way
+    // can leave other tape files after it: an unfinished data file, or nothing at
+    // all before a filemark. Deciding from the last tape file alone would then
+    // take the tape for one without an index, and a plain append would start a
+    // fresh index on it, on an encrypted tape too. So the search walks back over
+    // tape files that certainly hold no index, and stops at the first one that
+    // might: one that cannot be read is never stepped over.
+
+    // First line of every data file of an encrypted tape. Must match kHeaderMagic
+    // in tape_format.hpp plus its separating space (checked there).
+    inline constexpr std::string_view kEncryptedDataMagic = "tapir-session-v2 ";
+
+    // What the start of a tape file shows, as far as the search is concerned.
+    enum class TapeFileKind
+    {
+        Empty,          // a filemark straight away
+        Manifest,       // first member manifest.json with the tapir magic: an index
+        LegacyManifest, // manifest.json without the magic: an index of tapir 1.x, or a stray file
+        EncryptedData,  // a data file of an encrypted tape
+        OtherData,      // an archive whose first member is something else
+        Unreadable,     // a read error, or nothing recognisable: may be a damaged index
+    };
+
+    // Classifies the first bytes of a tape file (at least its first block). Pure,
+    // so it can be tested without a drive. Manifest here only means the first
+    // header says so; whether the whole index reads is checked separately.
+    TapeFileKind classify_tape_file_start(std::string_view head);
+
+    struct ManifestSearch
+    {
+        enum class Result
+        {
+            Found,     // `manifest` is the newest index, read from `tape_file`
+            NoIndex,   // no tape file holds an index: an empty tape, or data only
+            Blocked,   // `tape_file` may be an index but cannot be used; nothing is safe to assume
+            TapeError, // the tape could not be positioned, or its length not learnt
+        };
+        Result result = Result::TapeError;
+        int tape_files = 0;                               // tape files on the tape
+        int tape_file = -1;                               // Found and Blocked: which one
+        TapeFileKind blocking_kind = TapeFileKind::Unreadable; // Blocked: why
+        std::vector<int> passed_over;                     // newer tape files with no index, newest first
+        bool encrypted_data_seen = false;                 // one of those is an encrypted tape's data file
+        std::string manifest;
+    };
+
+    // The walk itself, from the last of `tape_files` tape files back to the first.
+    // `probe` reports what a tape file is and, for Manifest, fills in the whole
+    // index; it reports Unreadable for an index that does not read whole. Pure
+    // apart from what `probe` does, so it can be tested without a drive.
+    ManifestSearch search_manifest_backwards(
+        int tape_files, const std::function<TapeFileKind(int tape_file, std::string &manifest)> &probe);
 
     // TODO: add hardware encryption possibility (possibly stenc as a library if it has one)
     // and openssl fallback for AES256-GCM (the same algorithm as the LTO hardware uses), also encrypting the index.
@@ -149,6 +204,12 @@ namespace tapir
         // and rollback). Returns false if the tape file is not a tapir manifest.
         bool read_manifest_at(int tape_file, std::string &out);
 
+        // The newest index on the tape (see ManifestSearch). Reads the last tape
+        // file first, as read_latest_manifest does; only if that is not a readable
+        // index does it walk back. Everything that is about to add to a tape uses
+        // this, so that an unfinished run cannot make a tape look new.
+        ManifestSearch find_latest_manifest();
+
         // Extract one member from the data archive at `tape_file`. When both
         // `block_num` and `block_offset` are >= 0, seeks straight to the member's
         // block and skips the within-block header offset (fast path); otherwise, or
@@ -245,6 +306,8 @@ namespace tapir
 
     private:
         bool position_latest_manifest();
+        // The probe of find_latest_manifest: reads the start of one tape file.
+        TapeFileKind probe_tape_file(int tape_file, std::string &manifest);
         bool position_data(int tape_file);
         // FSF to tape_file, then MTFSR by block_within_file (0 = no FSR).
         // block_within_file is the physical-block offset of the member's tar header

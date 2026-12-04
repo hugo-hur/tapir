@@ -38,8 +38,8 @@ mktapir_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(JSON_CFLAGS) $(CRYPTO_CFLAGS)
 mktapir_LDADD    = libtapir.a $(LIBARCHIVE_LIBS) $(CRYPTO_LIBS)
 
 # Unit tests (make check)
-check_PROGRAMS   = test_security test_index test_cli test_block_offset test_tar_io test_seek_plan test_capacity_page test_tape_seq test_tape_seek
-TESTS            = test_security test_index test_cli test_block_offset test_tar_io test_seek_plan test_capacity_page test_tape_seq test_tape_seek \
+check_PROGRAMS   = test_security test_index test_cli test_block_offset test_tar_io test_seek_plan test_find_index test_capacity_page test_tape_seq test_tape_seek
+TESTS            = test_security test_index test_cli test_block_offset test_tar_io test_seek_plan test_find_index test_capacity_page test_tape_seq test_tape_seek \
                    test_tape_mount.sh test_tape_import.sh test_tape_append.sh \
                    test_tape_import_fix.sh test_tape_upgrade.sh test_tape_ew.sh
 
@@ -144,6 +144,11 @@ test_tar_io_LDADD    = libtapir.a $(LIBARCHIVE_LIBS) $(CRYPTO_LIBS)
 test_seek_plan_SOURCES  = test_seek_plan.cpp
 test_seek_plan_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(CRYPTO_CFLAGS)
 test_seek_plan_LDADD    = libtapir.a $(LIBARCHIVE_LIBS) $(CRYPTO_LIBS)
+
+# How the newest index is found when tape files follow it that hold none. No hardware.
+test_find_index_SOURCES  = test_find_index.cpp test_tape_common.hpp
+test_find_index_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(CRYPTO_CFLAGS)
+test_find_index_LDADD    = libtapir.a $(LIBARCHIVE_LIBS) $(CRYPTO_LIBS)
 
 # Pure unit test of the SCSI Tape Capacity log-page parser (statfs/df). No hardware.
 test_capacity_page_SOURCES  = test_capacity_page.cpp

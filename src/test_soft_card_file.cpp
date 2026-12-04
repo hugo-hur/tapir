@@ -176,7 +176,9 @@ static void test_issuer_state_survives()
         CHECK(VerifySessionStart(genesis, s2.record, 1, 128));
         CHECK(ConstantTimeEqual(s2.name_key.span(), name_key.span()));
         CHECK(card->Remaining() == 3);
-        const CardSignature statement_sig = EndWriteSession(*card, s2, tip);
+        const Hash body = tip;
+        const CardSignature statement_sig = EndWriteSession(*card, s2, body);
+        tip = StatementHashOf(genesis.uuid, 2, GenesisHash(genesis), body); // what the card linked and holds
         CHECK(statement_sig.number == 3);
         CHECK(VerifyStatementSignature(issuer_key, genesis.uuid, 2, tip, statement_sig));
     }

@@ -204,7 +204,7 @@ static void test_tape()
     CHECK(g1.statement.encapsulation_hash == EncapsulationHash(s1.record));
     CHECK(g1.statement.data_tape_file == 1 && g1.statement.block_factor == 256); // from the session
     CheckAppend(m0, s1, g1); // before the card is asked to sign
-    const EncryptedManifest m1 = AppendSession(m0, s1, g1, EndWriteSession(issuer, s1, StatementHash(g1.statement)));
+    const EncryptedManifest m1 = AppendSession(m0, s1, g1, EndWriteSession(issuer, s1, StatementBodyHash(g1.statement)));
     CHECK(VerifyManifest(m1).status == ManifestStatus::Ok);
     CHECK(static_cast<bool>(VerifyManifest(m1)));
     CHECK(LiveTags(m1) == (std::set<NameTag>{tag_a, tag_dir, tag_b}));
@@ -232,7 +232,7 @@ static void test_tape()
     const NameTag tag_c = MakeNameTag(s2.name_key.span(), NameKind::File, "/c");
     SessionGroup g2 = MakeGroup(s2, data_file_facts(read1->genesis, 3, 1796299200), 4, {tag_b, tag_c}, {tag_a, tag_b},
                                 text_bytes(list2));
-    const CardSignature sig2 = EndWriteSession(issuer, s2, StatementHash(g2.statement));
+    const CardSignature sig2 = EndWriteSession(issuer, s2, StatementBodyHash(g2.statement));
     const EncryptedManifest m2 = AppendSession(*read1, s2, g2, sig2);
     CHECK(VerifyManifest(m2).status == ManifestStatus::Ok);
     CHECK(m2.groups.size() == 2);
@@ -300,6 +300,17 @@ static void test_tape()
         t = m2;
         t.newest_signature = s2.record.start_signature;
         CHECK(VerifyManifest(t).chain.status == ChainStatus::BadStatementSignature);
+        // Every group carries its session's start signature, and it is checked.
+        CHECK(m2.groups[0].start_signature == s1.record.start_signature &&
+              m2.groups[1].start_signature == s2.record.start_signature);
+        CHECK(SessionRecordOf(m2.groups[1]).start_signature == s2.record.start_signature);
+        t = m2;
+        std::swap(t.groups[0].start_signature, t.groups[1].start_signature);
+        CHECK(VerifyManifest(t).status == ManifestStatus::BadChain &&
+              VerifyManifest(t).chain.status == ChainStatus::BadStartSignature && VerifyManifest(t).group == 0);
+        t = m2;
+        t.groups[1].start_signature = m2.newest_signature;
+        CHECK(VerifyManifest(t).chain.status == ChainStatus::BadStartSignature && VerifyManifest(t).group == 1);
         // An honest older manifest still verifies on its own: that is what a rollback shows.
         CHECK(VerifyManifest(m1).status == ManifestStatus::Ok);
     }
@@ -348,6 +359,14 @@ static void test_tape()
         CHECK(outer != std::string::npos && outer > moved.find("\"groups\""));
         moved.replace(outer, uuid_text.size(), other_text);
         CHECK(!ManifestFromJson(moved));
+
+        // A group without its start signature is not part of a manifest.
+        std::string no_start = json1;
+        const auto start_at = no_start.find("\"start_signature\"");
+        CHECK(start_at != std::string::npos);
+        no_start.replace(start_at, 17, "\"start_signaturE\"");
+        CHECK(!ManifestFromJson(no_start));
+        CHECK(back && back->groups[0].start_signature == finished.groups[0].start_signature);
 
         // Groups without the signature on the newest statement are not a manifest.
         std::string no_newest = json1;

@@ -43,6 +43,65 @@
 
 using namespace tapir;
 
+static std::string join_numbers(const std::vector<int> &v)
+{
+    std::string out;
+    for (std::size_t i = 0; i < v.size(); ++i)
+        out += (i ? "," : "") + std::to_string(v[i]);
+    return out;
+}
+
+// Finds the newest index the way everything that adds to a tape must: by walking
+// back over tape files that certainly hold none (Tape::find_latest_manifest), not
+// by looking at the last tape file alone. Prints what the user needs to know.
+// False: stop; nothing has been written.
+static bool find_index(Tape &tape, ManifestSearch &found)
+{
+    found = tape.find_latest_manifest();
+    switch (found.result)
+    {
+    case ManifestSearch::Result::TapeError:
+        std::fprintf(stderr, "mktapir: cannot read the tape to find its index\n");
+        return false;
+    case ManifestSearch::Result::Blocked:
+        if (found.blocking_kind == TapeFileKind::LegacyManifest)
+            std::fprintf(stderr,
+                         "mktapir: tape file %d holds a manifest.json without the tapir mark: an index of\n"
+                         "         tapir 1.x (convert it with tfsck --upgrade-manifest) or an unrelated\n"
+                         "         archive. Nothing written.\n",
+                         found.tape_file);
+        else
+            std::fprintf(stderr,
+                         "mktapir: tape file %d cannot be read, or does not read as a whole index. It may\n"
+                         "         be the newest index, damaged or cut off. Nothing written: stepping over\n"
+                         "         it could drop what it holds, and a new index would hide the tape's\n"
+                         "         contents. Try again (a read error may pass), or check the tape with tfsck.\n",
+                         found.tape_file);
+        return false;
+    case ManifestSearch::Result::Found:
+    case ManifestSearch::Result::NoIndex:
+        break;
+    }
+    if (!found.passed_over.empty())
+        std::fprintf(stderr,
+                     "mktapir: tape file(s) %s after the newest index hold no index (left by a run that\n"
+                     "         did not finish?); they stay on the tape as they are\n",
+                     join_numbers(found.passed_over).c_str());
+    return true;
+}
+
+// An encrypted tape must never get a plain index: refuses if anything found on the
+// way to the newest index belongs to an encrypted tape.
+static bool refuse_if_encrypted_data(const ManifestSearch &found)
+{
+    if (!found.encrypted_data_seen)
+        return false;
+    std::fprintf(stderr,
+                 "mktapir: this tape holds data files of an encrypted tape, but no encrypted index was\n"
+                 "         found after them; refusing to write a plain index onto it\n");
+    return true;
+}
+
 // import: index existing tar tape files. `files` empty → every data tape file.
 // Block size is auto-detected per file; bf_hint (-b) is only a fallback/override.
 static int do_import(const std::string &dev, const std::vector<int> &files, int bf_hint, int mbf, bool verbose)
@@ -72,12 +131,14 @@ static int do_import(const std::string &dev, const std::vector<int> &files, int 
     Index idx;
     if (!files.empty())
     {
-        std::string manifest;
-        if (tape.read_latest_manifest(manifest))
+        ManifestSearch found;
+        if (!find_index(tape, found) || refuse_if_encrypted_data(found))
+            return 1;
+        if (found.result == ManifestSearch::Result::Found)
         {
             try
             {
-                idx.load(manifest);
+                idx.load(found.manifest);
                 std::fprintf(stderr, "mktapir: loaded existing index (%zu file(s))\n", idx.flat().size());
             }
             catch (const UnsupportedManifest &ex)
@@ -89,12 +150,17 @@ static int do_import(const std::string &dev, const std::vector<int> &files, int 
             }
             catch (const std::exception &ex)
             {
-                std::fprintf(stderr, "mktapir: existing manifest unreadable (%s); starting fresh\n", ex.what());
+                // A new index would hide everything the old one lists.
+                std::fprintf(stderr,
+                             "mktapir: the newest index (tape file %d) cannot be loaded (%s); nothing written.\n"
+                             "         tfsck can check it and roll back to an earlier index.\n",
+                             found.tape_file, ex.what());
+                return 1;
             }
         }
         else
         {
-            std::fprintf(stderr, "mktapir: no existing manifest; starting fresh\n");
+            std::fprintf(stderr, "mktapir: no index anywhere on this tape; starting a new one\n");
         }
     }
     else
@@ -497,8 +563,11 @@ static int do_append(const std::string &dev, const std::string &tarpath,
     tape.set_verbose(verbose); // narrate tape positioning/reads
     Index idx;
 
-    std::string manifest;
-    const bool have_manifest = tape.read_latest_manifest(manifest);
+    ManifestSearch found;
+    if (!find_index(tape, found))
+        return 1;
+    const bool have_manifest = found.result == ManifestSearch::Result::Found;
+    const std::string &manifest = found.manifest;
 #ifdef TAPIR_ENCRYPTION
     if (have_manifest && mk::is_encrypted_manifest(manifest))
     {
@@ -513,6 +582,9 @@ static int do_append(const std::string &dev, const std::string &tarpath,
         return mk::encrypted_append(tape, manifest, crypt.card, source, bf, verbose, crypt.replace);
     }
 #endif
+    // From here on nothing found shows an encrypted tape, unless a data file does.
+    if (refuse_if_encrypted_data(found))
+        return 1;
     if (!crypt.card.empty() || crypt.replace)
     {
         std::fprintf(stderr, "mktapir: --card and --replace apply to encrypted tapes only; this tape is not one\n");
@@ -534,12 +606,26 @@ static int do_append(const std::string &dev, const std::string &tarpath,
         }
         catch (const std::exception &ex)
         {
-            std::fprintf(stderr, "mktapir: existing manifest unreadable (%s); starting fresh\n", ex.what());
+            // A new index would hide everything the old one lists.
+            std::fprintf(stderr,
+                         "mktapir: the newest index (tape file %d) cannot be loaded (%s); nothing written.\n"
+                         "         tfsck can check it and roll back to an earlier index.\n",
+                         found.tape_file, ex.what());
+            return 1;
         }
+        if (!found.passed_over.empty())
+            std::fprintf(stderr, "mktapir: `mktapir import %s -f %s` can add what those tape files hold\n",
+                         dev.c_str(), join_numbers(found.passed_over).c_str());
+    }
+    else if (found.tape_files > 0)
+    {
+        std::fprintf(stderr, "mktapir: no index anywhere on this tape (%d tape file(s) of other data);\n"
+                             "         starting a new index\n",
+                     found.tape_files);
     }
     else
     {
-        std::fprintf(stderr, "mktapir: no existing manifest; starting a new index\n");
+        std::fprintf(stderr, "mktapir: empty tape; starting a new index\n");
     }
     return append_data(tape, idx, tarpath, filelist, bf, mbf, verbose, /*from_start=*/false);
 }
@@ -551,13 +637,15 @@ static int do_finish(const std::string &dev, int mbf, bool verbose, const CryptO
 #ifdef TAPIR_ENCRYPTION
     Tape tape(dev, mbf);
     tape.set_verbose(verbose);
-    std::string manifest;
-    if (!tape.read_latest_manifest(manifest) || !mk::is_encrypted_manifest(manifest))
+    ManifestSearch found;
+    if (!find_index(tape, found))
+        return 1;
+    if (found.result != ManifestSearch::Result::Found || !mk::is_encrypted_manifest(found.manifest))
     {
         std::fprintf(stderr, "mktapir: finish applies to encrypted tapes only; no encrypted manifest found\n");
         return 1;
     }
-    return mk::encrypted_finish(tape, manifest, crypt.card);
+    return mk::encrypted_finish(tape, found.manifest, crypt.card);
 #else
     (void)dev; (void)mbf; (void)verbose; (void)crypt;
     std::fprintf(stderr, "mktapir: this build has no encryption support (it needs OpenSSL 3.5 or newer)\n");

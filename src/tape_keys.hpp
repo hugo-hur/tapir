@@ -104,8 +104,7 @@ namespace tapir::security
     {
         std::uint64_t generation = 0;
         Hash prev{};                                     // hash of the statement it continues from
-        CardSignature start_signature;                   // the card's signature on the session's start;
-                                                         //   empty where a record was rebuilt from a manifest
+        CardSignature start_signature;                   // the card's signature on the session's start
         std::array<std::byte, kMlKemCiphertextSize> C{}; // encapsulation to the tape's public key,
         std::array<std::byte, kP384PublicSize> E{};      //   ML-KEM part and P-384 part
     };
@@ -134,9 +133,13 @@ namespace tapir::security
     WriteSession BeginWriteSession(IssuerCard &issuer, const TapeGenesis &genesis, const Hash &prev,
                                    std::uint32_t data_tape_file, std::uint32_t block_factor);
 
-    // End it: the card signs the statement's hash. Uses one more signature.
-    // Verified before returning, as above.
-    CardSignature EndWriteSession(IssuerCard &issuer, const WriteSession &session, const Hash &statement_hash);
+    // End it. `body_hash` is StatementBodyHash of the session's statement; the
+    // card computes the statement's hash from it and from its own record of the
+    // session (IssuerCard::EndSession) and signs that. Uses one more signature.
+    // Verified before returning against StatementHashOf(uuid, generation,
+    // session.record.prev, body_hash): a card that linked the statement to
+    // anything else than the session's own prev fails here (CryptoError).
+    CardSignature EndWriteSession(IssuerCard &issuer, const WriteSession &session, const Hash &body_hash);
 
     // The card's signature on a session's start: that this issuer started session
     // `generation` of this tape, continuing from `prev`, as this tape file, with

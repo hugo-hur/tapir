@@ -193,8 +193,9 @@ namespace tapir::security
 
     // ── statement ────────────────────────────────────────────────────────────────
     //
-    // What one session claims, in fixed binary form. The issuer card signs its
-    // hash; the next statement repeats that hash as `prev`.
+    // What one session claims. Its hash is StatementHashOf(uuid, generation, prev,
+    // body hash): the issuer card computes that itself when the session ends and
+    // signs it (IssuerCard::EndSession); the next statement repeats it as `prev`.
     struct Statement
     {
         TapeUuid uuid{};
@@ -212,18 +213,25 @@ namespace tapir::security
         friend bool operator==(const Statement &, const Statement &) = default;
     };
 
-    std::vector<std::byte> StatementBytes(const Statement &statement);
+    // Every field but uuid, generation and prev, in fixed binary form, and its
+    // SHA-256: what the writer hands the card at the end of a session.
+    std::vector<std::byte> StatementBodyBytes(const Statement &statement);
+    Hash StatementBodyHash(const Statement &statement);
+    // StatementHashOf(uuid, generation, prev, StatementBodyHash(statement)).
     Hash StatementHash(const Statement &statement);
 
     // ── the chain of a whole tape ────────────────────────────────────────────────
     //
-    // What the newest manifest holds: the tape start, every statement, and the
-    // card's signature on the newest statement only. Each statement vouches for
-    // the one before it through `prev`, so that one signature covers them all.
+    // What the newest manifest holds: the tape start, every statement with the
+    // card's signature on its session's start, and the card's signature on the
+    // newest statement. Each statement vouches for the one before it through
+    // `prev`, so that one signature covers them all: the card computed each of
+    // those hashes itself, from the prev it had recorded.
     struct TapeChain
     {
         TapeGenesis genesis;
         std::vector<Statement> statements;             // oldest first; empty right after tape start
+        std::vector<CardSignature> start_signatures;   // one per statement: SessionStartMessage of its session
         std::optional<CardSignature> newest_signature; // the card's signature on the last statement
         std::optional<CardSignature> final_signature;  // present once the tape was finished
     };
@@ -235,7 +243,8 @@ namespace tapir::security
         WrongTape,             // a statement names another tape or another tape start
         BrokenLink,            // a statement does not continue from the one before it
         BadOrder,              // generation numbers do not increase
-        MissingSignature,      // statements exist but the signature on the newest does not
+        MissingSignature,      // statements exist but the signature on the newest does not, or a start signature is missing
+        BadStartSignature,     // the issuer card did not start a session as its statement says
         BadStatementSignature, // the issuer card did not sign the last statement
         BadSignatureOrder,     // the card's signature numbers are not in the order of events
         BadFinal,              // the closing signature

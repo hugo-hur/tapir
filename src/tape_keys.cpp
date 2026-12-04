@@ -201,10 +201,12 @@ namespace tapir::security
         return session;
     }
 
-    CardSignature EndWriteSession(IssuerCard &issuer, const WriteSession &session, const Hash &statement_hash)
+    CardSignature EndWriteSession(IssuerCard &issuer, const WriteSession &session, const Hash &body_hash)
     {
         const IssuerPublicKey issuer_key = issuer.PublicKey();
-        CardSignature signature = issuer.EndSession(session.uuid, session.record.generation, statement_hash);
+        const Hash statement_hash =
+            StatementHashOf(session.uuid, session.record.generation, session.record.prev, body_hash);
+        CardSignature signature = issuer.EndSession(session.uuid, session.record.generation, body_hash);
         if (!VerifyStatementSignature(issuer_key, session.uuid, session.record.generation, statement_hash, signature))
             throw CryptoError("EndWriteSession: the issuer card's statement signature does not verify");
         return signature;

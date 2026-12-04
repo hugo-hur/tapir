@@ -92,6 +92,7 @@ namespace tapir::security
                   {"tags_sha256", ToHex(s.tags_hash)},
                   {"claimed_time", s.claimed_time},
                   {"prev", ToHex(s.prev)}}},
+                {"start_signature", SignatureJson(g.start_signature)},
                 {"C", ToBase64(g.C)},
                 {"E", ToBase64(g.E)},
                 {"name_tags", TagsJson(g.name_tags)},
@@ -118,6 +119,7 @@ namespace tapir::security
             sf.Hex("tags_sha256", s.tags_hash);
             s.claimed_time = sf.Int64("claimed_time");
             sf.Hex("prev", s.prev);
+            g.start_signature = SignatureFromJson(f.Object("start_signature"));
 
             f.Base64("C", g.C);
             f.Base64("E", g.E);
@@ -193,6 +195,7 @@ namespace tapir::security
                            std::span<const std::byte> entries)
     {
         SessionGroup group;
+        group.start_signature = session.record.start_signature;
         group.manifest_tape_file = manifest_tape_file;
         group.C = session.record.C;
         group.E = session.record.E;
@@ -245,6 +248,7 @@ namespace tapir::security
         SessionRecord record;
         record.generation = group.statement.generation;
         record.prev = group.statement.prev;
+        record.start_signature = group.start_signature;
         record.C = group.C;
         record.E = group.E;
         return record;
@@ -255,8 +259,12 @@ namespace tapir::security
         TapeChain chain;
         chain.genesis = manifest.genesis;
         chain.statements.reserve(manifest.groups.size());
+        chain.start_signatures.reserve(manifest.groups.size());
         for (const SessionGroup &group : manifest.groups)
+        {
             chain.statements.push_back(group.statement);
+            chain.start_signatures.push_back(group.start_signature);
+        }
         if (!manifest.groups.empty())
             chain.newest_signature = manifest.newest_signature;
         chain.final_signature = manifest.final_signature;
