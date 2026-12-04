@@ -9,7 +9,8 @@ libtapir_a_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(JSON_CFLAGS) $(CRYPTO_CFLAGS)
 # The encryption code (primitives, card interfaces, tape keys) needs OpenSSL >= 3.5;
 # see configure --enable-encryption.
 if TAPIR_ENCRYPTION
-libtapir_a_SOURCES += crypto.cpp crypto.hpp lms.cpp lms.hpp card.cpp card.hpp tape_keys.cpp tape_keys.hpp \
+libtapir_a_SOURCES += crypto.cpp crypto.hpp lms.cpp lms.hpp card.cpp card.hpp card_apdu.cpp card_apdu.hpp \
+                      tape_keys.cpp tape_keys.hpp \
                       tape_format.cpp tape_format.hpp tape_manifest.cpp tape_manifest.hpp \
                       tape_stream.cpp tape_stream.hpp session_entries.cpp session_entries.hpp \
                       encrypted_append.cpp encrypted_append.hpp \
@@ -75,11 +76,12 @@ test_lms_SOURCES  = test_lms.cpp test_vectors_lms.hpp
 test_lms_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(CRYPTO_CFLAGS)
 test_lms_LDADD    = libtapir.a $(CRYPTO_LIBS)
 
-# The card interfaces and the tape-key layer, driven through the software cards:
-# tape start, write sessions, public verification and restore, with no hardware.
+# The card interfaces and the tape-key layer: tape start, write sessions, public
+# verification and restore. The issuer card is the real applet in the card
+# simulator (below); without it these tests skip.
 check_PROGRAMS += test_card
 TESTS          += test_card
-test_card_SOURCES  = test_card.cpp
+test_card_SOURCES  = test_card.cpp test_sim_card.hpp
 test_card_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(CRYPTO_CFLAGS)
 test_card_LDADD    = libtapir.a $(CRYPTO_LIBS)
 
@@ -87,7 +89,7 @@ test_card_LDADD    = libtapir.a $(CRYPTO_LIBS)
 # and the chain of a tape, on a small tape built in memory.
 check_PROGRAMS += test_tape_format
 TESTS          += test_tape_format
-test_tape_format_SOURCES  = test_tape_format.cpp
+test_tape_format_SOURCES  = test_tape_format.cpp test_sim_card.hpp
 test_tape_format_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(CRYPTO_CFLAGS)
 test_tape_format_LDADD    = libtapir.a $(CRYPTO_LIBS)
 
@@ -95,7 +97,7 @@ test_tape_format_LDADD    = libtapir.a $(CRYPTO_LIBS)
 # session log and its public check, and that Index refuses it by name.
 check_PROGRAMS += test_tape_manifest
 TESTS          += test_tape_manifest
-test_tape_manifest_SOURCES  = test_tape_manifest.cpp
+test_tape_manifest_SOURCES  = test_tape_manifest.cpp test_sim_card.hpp
 test_tape_manifest_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(CRYPTO_CFLAGS)
 test_tape_manifest_LDADD    = libtapir.a $(CRYPTO_LIBS)
 
@@ -103,7 +105,7 @@ test_tape_manifest_LDADD    = libtapir.a $(CRYPTO_LIBS)
 # the tape files: write through libarchive, then read back as a restore does.
 check_PROGRAMS += test_encrypted_append
 TESTS          += test_encrypted_append
-test_encrypted_append_SOURCES  = test_encrypted_append.cpp
+test_encrypted_append_SOURCES  = test_encrypted_append.cpp test_sim_card.hpp
 test_encrypted_append_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(CRYPTO_CFLAGS)
 test_encrypted_append_LDADD    = libtapir.a $(LIBARCHIVE_LIBS) $(CRYPTO_LIBS)
 
@@ -115,6 +117,26 @@ test_soft_card_file_SOURCES  = test_soft_card_file.cpp
 test_soft_card_file_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(CRYPTO_CFLAGS)
 test_soft_card_file_LDADD    = libtapir.a $(LIBARCHIVE_LIBS) $(CRYPTO_LIBS)
 endif
+
+# The issuer applet and its simulator host, built for the tests that need an
+# issuer card (configure --with-jcardsim --with-javacard-pqc). One Java process
+# per card; the card lives only as long as the test's object.
+CARD_JAVA_FILES = $(top_srcdir)/card/issuer/com/kestosystems/tapir/issuer/IssuerApplet.java \
+            $(top_srcdir)/card/sim/SimHost.java
+EXTRA_DIST += $(CARD_JAVA_FILES)
+if TAPIR_CARD_SIM
+check_DATA = card-classes.stamp
+card-classes.stamp: $(CARD_JAVA_FILES) $(JAVACARD_PQC_DIR)/src/com/kestosystems/javacard/pqc/Lms.java
+	rm -rf card-classes && mkdir card-classes
+	$(JAVAC) -Xlint:all -Xlint:-options -Werror -d card-classes -cp '$(JCARDSIM_JAR)' \
+	    '$(JAVACARD_PQC_DIR)'/src/com/kestosystems/javacard/pqc/*.java $(CARD_JAVA_FILES)
+	touch $@
+AM_TESTS_ENVIRONMENT += TAPIR_JAVA='$(JAVA)'; export TAPIR_JAVA; \
+                        TAPIR_SIM_CLASSPATH='$(abs_builddir)/card-classes:$(JCARDSIM_JAR)'; \
+                        export TAPIR_SIM_CLASSPATH;
+endif
+clean-local:
+	rm -rf card-classes card-classes.stamp
 
 test_security_SOURCES  = test_security.cpp
 test_security_CPPFLAGS = $(CRYPTO_CFLAGS)

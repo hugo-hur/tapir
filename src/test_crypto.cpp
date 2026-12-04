@@ -532,32 +532,6 @@ static void test_hybrid_card_wrap()
     CHECK(!unwrap(card_a, enc_b.E, enc_a.C, w_a, got)); // right ciphertext, someone else's point
 }
 
-// ── SLH-DSA-SHA2-256s ─────────────────────────────────────────────────────────
-
-static void test_slh_dsa()
-{
-    std::puts("-- SLH-DSA-SHA2-256s: sign, verify, refuse tampering (slow: a few seconds)");
-    const auto kp = SlhDsaGenerate();
-    const auto msg = AsBytes("tapir/v2/statement: example");
-
-    const auto sig = SlhDsaSign(kp.secret.span(), msg);
-    CHECK(sig.size() == kSlhDsaSignatureSize);
-    CHECK(SlhDsaVerify(kp.pub, msg, sig));
-
-    CHECK(!SlhDsaVerify(kp.pub, AsBytes("tapir/v2/statement: exbmple"), sig)); // message
-    auto bad = sig;
-    bad[bad.size() / 2] ^= std::byte{0x01};
-    CHECK(!SlhDsaVerify(kp.pub, msg, bad)); // signature
-    CHECK(!SlhDsaVerify(kp.pub, msg, std::span<const std::byte>(sig).first(sig.size() - 1))); // length
-    const auto other = SlhDsaGenerate();
-    CHECK(!SlhDsaVerify(other.pub, msg, sig)); // key
-
-    // An empty message is signable.
-    const auto sig_empty = SlhDsaSign(kp.secret.span(), {});
-    CHECK(SlhDsaVerify(kp.pub, {}, sig_empty));
-    CHECK(!SlhDsaVerify(kp.pub, msg, sig_empty));
-}
-
 int main()
 {
     std::puts("=== test_crypto: OpenSSL-backed primitives ===");
@@ -578,7 +552,6 @@ int main()
     test_hybrid_combiner();
     test_hybrid_known_answer();
     test_hybrid_card_wrap();
-    test_slh_dsa();
 
     std::printf("=== %d passed, %d failed ===\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

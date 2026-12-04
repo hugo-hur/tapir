@@ -11,6 +11,7 @@
 // Run via: make check
 
 #include "card.hpp"
+#include "test_sim_card.hpp"
 #include "crypto.hpp"
 #include "encrypted_append.hpp"
 #include "index.hpp"
@@ -48,6 +49,7 @@
 
 using namespace tapir;
 using namespace tapir::security;
+using tapir::security::testing::SimIssuerCard;
 
 static int g_pass = 0, g_fail = 0;
 
@@ -317,7 +319,7 @@ static void test_runs()
     cards.emplace_back(kClientPin, 8);
     cards.emplace_back(kClientPin, 8);
     const std::vector<OpeningKey> key_list{cards[0].PublicKey(), cards[1].PublicKey()};
-    SoftIssuerCard issuer(kAdminPin, 32);
+    SimIssuerCard issuer(kAdminPin, 32);
     issuer.Login(kAdminPin);
     issuer.GenerateKeys();
     issuer.LoadKeyList(key_list);
@@ -536,18 +538,18 @@ static void test_runs()
         // (The card certifies generation 4 next, whatever the writer shows it.)
 
         // Another provider's card.
-        SoftIssuerCard other(kAdminPin, 4);
+        SimIssuerCard other(kAdminPin, 4);
         other.Login(kAdminPin);
         other.GenerateKeys();
         other.LoadKeyList(key_list);
         other.Logout();
         CHECK_REFUSED(EncryptedAppend(json3, other), "another issuer card");
-        SoftIssuerCard blank(kAdminPin, 4);
+        SimIssuerCard blank(kAdminPin, 4);
         CHECK_REFUSED(EncryptedAppend(json3, blank), "cannot be used");
 
         // A card whose last signature is held back for closing its tape: the run
         // stops at Begin, the tape is untouched.
-        SoftIssuerCard small(kAdminPin, 2);
+        SimIssuerCard small(kAdminPin, 2);
         small.Login(kAdminPin);
         small.GenerateKeys();
         small.LoadKeyList(key_list);
@@ -567,10 +569,10 @@ static void test_runs()
 
     // ·· starting a tape that cannot be started ··
     {
-        SoftIssuerCard blank(kAdminPin, 4);
+        SimIssuerCard blank(kAdminPin, 4);
         CHECK_REFUSED(StartEncryptedTape(blank), "cannot start a tape");
         // A key list with a card of a kind this build cannot wrap to: no tape, no signature.
-        SoftIssuerCard mixed(kAdminPin, 4);
+        SimIssuerCard mixed(kAdminPin, 4);
         mixed.Login(kAdminPin);
         mixed.GenerateKeys();
         std::vector<OpeningKey> list = key_list;
@@ -580,7 +582,7 @@ static void test_runs()
         CHECK_REFUSED(StartEncryptedTape(mixed), "cannot wrap to");
         CHECK(mixed.Remaining() == 4 && mixed.Ledger().empty());
         // A card with one signature: the tape could be started but never closed, so it is not started.
-        SoftIssuerCard last(kAdminPin, 1);
+        SimIssuerCard last(kAdminPin, 1);
         last.Login(kAdminPin);
         last.GenerateKeys();
         last.LoadKeyList(key_list);
@@ -592,7 +594,7 @@ static void test_runs()
     // ·· a run that stops halfway, and a manifest that never reached the tape ··
     std::puts("-- a stopped run and a lost manifest: the next run carries on");
     {
-        SoftIssuerCard card2(kAdminPin, 16);
+        SimIssuerCard card2(kAdminPin, 16);
         card2.Login(kAdminPin);
         card2.GenerateKeys();
         card2.LoadKeyList(key_list);
@@ -652,6 +654,7 @@ static void test_runs()
 
 int main()
 {
+    tapir::security::testing::RequireCardSim("test_encrypted_append");
     std::puts("== append runs on an encrypted tape (files standing in for the tape) ==");
 
     // Work in a fresh directory with short relative paths, so member names are short too.

@@ -3,12 +3,14 @@
 
 // test_tape_format.cpp — the encrypted data-file format (tape_format.hpp):
 // frames, the hash tree, header blocks, statements and the chain of a tape.
-// Builds a small tape in memory with the software cards, verifies it the public
-// way, restores it with an opening card, and checks that damage and tampering
-// are caught at the right place. No tape and no card reader needed.
+// Builds a small tape in memory with the issuer applet in the card simulator and
+// software opening cards, verifies it the public way, restores it with an
+// opening card, and checks that damage and tampering are caught at the right
+// place. No tape and no card reader needed.
 // Run via: make check
 
 #include "card.hpp"
+#include "test_sim_card.hpp"
 #include "crypto.hpp"
 #include "tape_format.hpp"
 #include "tape_keys.hpp"
@@ -27,6 +29,7 @@
 #include <vector>
 
 using namespace tapir::security;
+using tapir::security::testing::SimIssuerCard;
 
 static int g_pass = 0, g_fail = 0;
 
@@ -487,7 +490,7 @@ static void test_tape()
     cards.emplace_back(kClientPin, 8);
     cards.emplace_back(kClientPin, 8);
     const std::vector<OpeningKey> key_list{cards[0].PublicKey(), cards[1].PublicKey()};
-    SoftIssuerCard issuer(kAdminPin, 16);
+    SimIssuerCard issuer(kAdminPin, 16);
     issuer.Login(kAdminPin);
     issuer.GenerateKeys();
     issuer.LoadKeyList(key_list);
@@ -841,6 +844,7 @@ static void test_tape()
 
 int main()
 {
+    tapir::security::testing::RequireCardSim("test_tape_format");
     std::puts("== encrypted data-file format ==");
     test_uuid_text();
     test_frames();

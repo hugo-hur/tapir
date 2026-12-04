@@ -80,7 +80,6 @@ namespace tapir::security
         using EcPointPtr = std::unique_ptr<EC_POINT, EcPointDeleter>;
 
         inline constexpr char kMlKemName[] = "ML-KEM-1024";
-        inline constexpr char kSlhDsaName[] = "SLH-DSA-SHA2-256s";
         inline constexpr char kP384Group[] = "P-384";
         // The Label of id-MLKEM1024-ECDH-P384-SHA3-256 in draft-ietf-lamps-pq-composite-kem-23.
         inline constexpr std::string_view kCompositeLabel = "MLKEM1024-P384";
@@ -527,59 +526,6 @@ namespace tapir::security
         const auto ss_ec = P384Shared(secret.p384.span(), E);
         const auto ss_pq = MlKemDecaps(secret.mlkem_seed.span(), C);
         return HybridCombine(ss_pq.span(), ss_ec.span(), E, pub.p384);
-    }
-
-    // ── SLH-DSA-SHA2-256s ────────────────────────────────────────────────────────
-
-    SlhDsaKeyPair SlhDsaGenerate()
-    {
-        PkeyPtr key(EVP_PKEY_Q_keygen(nullptr, nullptr, kSlhDsaName));
-        Require(key != nullptr, "SLH-DSA key generation failed");
-        SlhDsaKeyPair kp;
-        ExportOctets(key.get(), OSSL_PKEY_PARAM_PRIV_KEY, kp.secret.span(), "SLH-DSA secret key export failed");
-        ExportOctets(key.get(), OSSL_PKEY_PARAM_PUB_KEY, kp.pub, "SLH-DSA public key export failed");
-        return kp;
-    }
-
-    std::vector<std::byte> SlhDsaSign(std::span<const std::byte, kSlhDsaSecretSize> secret,
-                                      std::span<const std::byte> message)
-    {
-        OSSL_PARAM params[] = {OctetParam(OSSL_PKEY_PARAM_PRIV_KEY, secret), OSSL_PARAM_construct_end()};
-        const PkeyPtr key = FromParams(kSlhDsaName, EVP_PKEY_KEYPAIR, params, "SLH-DSA secret key import failed");
-
-        MdCtxPtr md(EVP_MD_CTX_new());
-        // No digest name: SLH-DSA hashes the message itself.
-        Require(md != nullptr &&
-                    EVP_DigestSignInit_ex(md.get(), nullptr, nullptr, nullptr, nullptr, key.get(), nullptr) == 1,
-                "SLH-DSA signing failed");
-        std::vector<std::byte> sig(kSlhDsaSignatureSize);
-        std::size_t len = sig.size();
-        const std::byte none{};
-        Require(EVP_DigestSign(md.get(), U8(sig.data()), &len, U8(message.empty() ? &none : message.data()),
-                               message.size()) == 1 &&
-                    len == sig.size(),
-                "SLH-DSA signing failed");
-        return sig;
-    }
-
-    bool SlhDsaVerify(std::span<const std::byte, kSlhDsaPublicSize> pub, std::span<const std::byte> message,
-                      std::span<const std::byte> signature)
-    {
-        if (signature.size() != kSlhDsaSignatureSize)
-            return false;
-        OSSL_PARAM params[] = {OctetParam(OSSL_PKEY_PARAM_PUB_KEY, pub), OSSL_PARAM_construct_end()};
-        const PkeyPtr key = FromParams(kSlhDsaName, EVP_PKEY_PUBLIC_KEY, params, "SLH-DSA public key import failed");
-
-        MdCtxPtr md(EVP_MD_CTX_new());
-        Require(md != nullptr &&
-                    EVP_DigestVerifyInit_ex(md.get(), nullptr, nullptr, nullptr, nullptr, key.get(), nullptr) == 1,
-                "SLH-DSA verification setup failed");
-        const std::byte none{};
-        const int rc = EVP_DigestVerify(md.get(), U8(signature.data()), signature.size(),
-                                        U8(message.empty() ? &none : message.data()), message.size());
-        if (rc != 1)
-            ERR_clear_error(); // a wrong signature is an answer, not an error
-        return rc == 1;
     }
 
 } // namespace tapir::security

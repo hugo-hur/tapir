@@ -269,12 +269,12 @@ static void test_card_signature(const std::vector<Case> &cases)
         msg.push_back(std::byte{0});
         CHECK(!VerifyCardSignature(key, msg, sig));
         CHECK(!VerifyCardSignature(key, c.msg, CardSignature{c.number, {}}));
-        // The same bytes under the software card's scheme, or an unknown one.
-        CHECK(!VerifyCardSignature(IssuerPublicKey{CardSignatureScheme::SoftSlhDsaSha2_256s, c.pub}, c.msg, sig));
+        // The same bytes under another scheme number: 1, the retired stand-in, or an unknown one.
+        CHECK(!VerifyCardSignature(IssuerPublicKey{static_cast<CardSignatureScheme>(1), c.pub}, c.msg, sig));
         CHECK(!VerifyCardSignature(IssuerPublicKey{static_cast<CardSignatureScheme>(0x7f), c.pub}, c.msg, sig));
         // The scheme is part of the fingerprint a provider publishes.
         CHECK(IssuerFingerprint(key) !=
-              IssuerFingerprint(IssuerPublicKey{CardSignatureScheme::SoftSlhDsaSha2_256s, c.pub}));
+              IssuerFingerprint(IssuerPublicKey{static_cast<CardSignatureScheme>(1), c.pub}));
     }
 }
 

@@ -4,8 +4,9 @@
 // crypto.hpp — OpenSSL-backed primitives for tapir's encrypted tape format.
 //
 // This is the lowest layer only: secure memory, randomness, HMAC-SHA-256,
-// AES-256-GCM, the hybrid key exchange and SLH-DSA signatures. It knows
-// nothing about tapes, manifests or cards. Needs OpenSSL >= 3.5 (ML-KEM, SLH-DSA);
+// AES-256-GCM and the hybrid key exchange. It knows nothing about tapes,
+// manifests or cards, and it signs nothing: the issuer card signs (LMS, which
+// tapir only checks, lms.hpp). Needs OpenSSL >= 3.5 (ML-KEM);
 // built only when configure enables encryption (TAPIR_ENCRYPTION).
 //
 // Conventions:
@@ -42,9 +43,6 @@ namespace tapir::security
     inline constexpr std::size_t kMlKemPublicSize = 1568;
     inline constexpr std::size_t kMlKemCiphertextSize = 1568;
     inline constexpr std::size_t kMlKemSharedSize = 32;
-    inline constexpr std::size_t kSlhDsaSecretSize = 128; // SLH-DSA-SHA2-256s
-    inline constexpr std::size_t kSlhDsaPublicSize = 64;
-    inline constexpr std::size_t kSlhDsaSignatureSize = 29792;
 
     class CryptoError : public std::runtime_error
     {
@@ -234,20 +232,6 @@ namespace tapir::security
     SecureBytes<kKeySize> HybridDecaps(const HybridSecretKey &secret, const HybridPublicKey &pub,
                                        std::span<const std::byte, kP384PublicSize> E,
                                        std::span<const std::byte, kMlKemCiphertextSize> C);
-
-    // ── SLH-DSA-SHA2-256s signatures (the per-session signing key) ───────────────
-
-    struct SlhDsaKeyPair
-    {
-        SecureBytes<kSlhDsaSecretSize> secret;
-        std::array<std::byte, kSlhDsaPublicSize> pub;
-    };
-    SlhDsaKeyPair SlhDsaGenerate();
-    std::vector<std::byte> SlhDsaSign(std::span<const std::byte, kSlhDsaSecretSize> secret,
-                                      std::span<const std::byte> message);
-    // False for a wrong signature, a wrong message or a signature of the wrong size.
-    [[nodiscard]] bool SlhDsaVerify(std::span<const std::byte, kSlhDsaPublicSize> pub,
-                                    std::span<const std::byte> message, std::span<const std::byte> signature);
 
 } // namespace tapir::security
 

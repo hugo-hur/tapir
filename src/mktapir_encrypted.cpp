@@ -106,20 +106,18 @@ namespace tapir::mk
                          "  new-opening <file> [--unwraps N]\n"
                          "      Make a software opening card file (development only). Its PIN is read\n"
                          "      from TAPIR_CARD_PIN or typed. N: lifetime number of unwraps (default 100).\n"
-                         "  new-issuer <file> [--supply N]\n"
-                         "      Make a software issuer card file (development only) with a signing key\n"
-                         "      of N signatures (default 1024). Its administration PIN is read from\n"
-                         "      TAPIR_CARD_ADMIN_PIN or typed.\n"
                          "  load-keys <issuer-card> <opening-card>...\n"
                          "      Load the public keys of the given opening cards into the issuer card.\n"
                          "      Needs the administration PIN. Works once: the list cannot be changed\n"
                          "      afterwards, so name every opening card of the client here.\n"
                          "  show <card>\n"
                          "      Print what a card says about itself. No PIN needed.\n"
-                         "A card is named as soft:<path> (a software card file).\n");
+                         "An opening card is named as soft:<path> (a software card file). The issuer\n"
+                         "card is the applet on a smart card; this build cannot reach a card reader\n"
+                         "yet, so the commands that need it stop with an error.\n");
         }
 
-        int CardNew(int argc, char **argv, bool issuer)
+        int CardNewOpening(int argc, char **argv)
         {
             if (argc < 1)
             {
@@ -127,8 +125,8 @@ namespace tapir::mk
                 return 2;
             }
             const std::string path = argv[0];
-            std::uint32_t count = issuer ? 1024 : 100;
-            const char *flag = issuer ? "--supply" : "--unwraps";
+            std::uint32_t count = 100;
+            const char *flag = "--unwraps";
             for (int i = 1; i < argc; ++i)
             {
                 if (std::strcmp(argv[i], flag) == 0 && i + 1 < argc && ParseCount(argv[i + 1], count))
@@ -139,17 +137,12 @@ namespace tapir::mk
                     return 2;
                 }
             }
-            const auto pin = issuer ? ReadPin("TAPIR_CARD_ADMIN_PIN", "Administration PIN for the new issuer card")
-                                    : ReadPin("TAPIR_CARD_PIN", "PIN for the new opening card");
+            const auto pin = ReadPin("TAPIR_CARD_PIN", "PIN for the new opening card");
             if (!pin)
                 return 1;
-            if (issuer)
-                CreateSoftIssuerCard(path, *pin, count);
-            else
-                CreateSoftOpeningCard(path, *pin, count);
+            CreateSoftOpeningCard(path, *pin, count);
             WarnIfSoftCard("soft:" + path);
-            std::fprintf(stderr, "mktapir: made %s card soft:%s (%s %u)\n", issuer ? "issuer" : "opening",
-                         path.c_str(), issuer ? "signatures" : "unwraps", count);
+            std::fprintf(stderr, "mktapir: made opening card soft:%s (unwraps %u)\n", path.c_str(), count);
             return 0;
         }
 
@@ -192,7 +185,9 @@ namespace tapir::mk
                 return 2;
             }
             const std::string spec = argv[0];
-            try
+            // A software card file is always an opening card; anything else would be
+            // an issuer card in a reader.
+            if (!IsSoftCardSpec(spec))
             {
                 const std::unique_ptr<IssuerCard> card = OpenIssuerCard(spec);
                 const IssuerPublicKey key = card->PublicKey();
@@ -213,11 +208,6 @@ namespace tapir::mk
                     std::printf("    %s  %llu session(s)%s\n", UuidToString(t.uuid).c_str(),
                                 static_cast<unsigned long long>(t.sessions), t.finished ? "  finished" : "");
                 return 0;
-            }
-            catch (const CardOpenError &e)
-            {
-                if (std::string_view(e.what()).find("not an issuer card") == std::string_view::npos)
-                    throw;
             }
             const std::unique_ptr<OpeningCard> card = OpenOpeningCard(spec);
             const OpeningKey key = card->PublicKey();
@@ -253,7 +243,7 @@ namespace tapir::mk
         {
             const std::uint32_t left = card.Remaining();
             const std::uint32_t held = card.HeldBack();
-            // The card keeps left >= held. A card file written before that rule may not.
+            // The card keeps left >= held; the subtraction is guarded all the same.
             const std::uint32_t free = left > held ? left - held : 0;
             std::fprintf(stderr, "mktapir: the issuer card has %u signature(s) left, %u of them held back "
                                  "to end open sessions and close open tapes\n", left, held);
@@ -275,9 +265,7 @@ namespace tapir::mk
         try
         {
             if (command == "new-opening")
-                return CardNew(argc - 1, argv + 1, /*issuer=*/false);
-            if (command == "new-issuer")
-                return CardNew(argc - 1, argv + 1, /*issuer=*/true);
+                return CardNewOpening(argc - 1, argv + 1);
             if (command == "load-keys")
                 return CardLoadKeys(argc - 1, argv + 1);
             if (command == "show")

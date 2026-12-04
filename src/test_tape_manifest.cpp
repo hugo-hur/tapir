@@ -3,12 +3,14 @@
 
 // test_tape_manifest.cpp — the manifest of an encrypted tape (tape_manifest.hpp):
 // name tags, encrypted file lists, the session log, its public check and its
-// JSON form. Builds the manifests of a small tape in memory with the software
-// cards, as successive runs of a writer would, and reads them back the way a
+// JSON form. Builds the manifests of a small tape in memory with the issuer
+// applet in the card simulator and software opening cards, as successive runs
+// of a writer would, and reads them back the way a
 // restore does. No tape and no card reader needed.
 // Run via: make check
 
 #include "card.hpp"
+#include "test_sim_card.hpp"
 #include "crypto.hpp"
 #include "index.hpp"
 #include "tape_format.hpp"
@@ -30,6 +32,7 @@
 #include <vector>
 
 using namespace tapir::security;
+using tapir::security::testing::SimIssuerCard;
 
 static int g_pass = 0, g_fail = 0;
 
@@ -170,7 +173,7 @@ static void test_tape()
     cards.emplace_back(kClientPin, 8);
     cards.emplace_back(kClientPin, 8);
     const std::vector<OpeningKey> key_list{cards[0].PublicKey(), cards[1].PublicKey()};
-    SoftIssuerCard issuer(kAdminPin, 16);
+    SimIssuerCard issuer(kAdminPin, 16);
     issuer.Login(kAdminPin);
     issuer.GenerateKeys();
     issuer.LoadKeyList(key_list);
@@ -432,6 +435,7 @@ static void test_tape()
 
 int main()
 {
+    tapir::security::testing::RequireCardSim("test_tape_manifest");
     std::puts("== manifest of an encrypted tape ==");
     test_name_tags();
     test_entries();

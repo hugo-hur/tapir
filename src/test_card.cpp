@@ -2,13 +2,16 @@
 // Copyright (C) 2026 Hugo Hurskainen
 
 // test_card.cpp — the card interfaces (card.hpp) and the tape-key layer
-// (tape_keys.hpp), driven through the software cards: the rules a card enforces,
-// tape start, write sessions, public verification and restore. No tape and no
-// card reader needed.
+// (tape_keys.hpp): the rules a card enforces, tape start, write sessions, public
+// verification and restore. The issuer card is tapir's issuer applet in the card
+// simulator (test_sim_card.hpp), the opening cards are software ones. No tape and
+// no card reader needed; without the simulator the test skips.
 // Run via: make check
 
 #include "byte_writer.hpp"
 #include "card.hpp"
+#include "lms.hpp"
+#include "test_sim_card.hpp"
 #include "crypto.hpp"
 #include "tape_format.hpp"
 #include "tape_keys.hpp"
@@ -27,6 +30,7 @@
 #include <vector>
 
 using namespace tapir::security;
+using tapir::security::testing::SimIssuerCard;
 
 static int g_pass = 0, g_fail = 0;
 
@@ -77,9 +81,9 @@ static bool same_key(const SecureBytes<kKeySize> &a, const SecureBytes<kKeySize>
 // the client's key list loaded, logged out again.
 static constexpr std::uint32_t kBf = 128; // blocking factor of the test sessions
 
-static SoftIssuerCard make_issuer(std::span<const OpeningKey> key_list, std::uint32_t supply)
+static SimIssuerCard make_issuer(std::span<const OpeningKey> key_list, std::uint32_t supply)
 {
-    SoftIssuerCard card(kAdminPin, supply);
+    SimIssuerCard card(kAdminPin, supply);
     card.Login(kAdminPin);
     card.GenerateKeys();
     card.LoadKeyList(key_list);
@@ -129,7 +133,7 @@ static void test_signed_message_layout()
 static void test_pin_rules()
 {
     std::puts("-- PIN: needed for administration, blocks after three wrong tries");
-    SoftIssuerCard card(kAdminPin, 4);
+    SimIssuerCard card(kAdminPin, 4);
     CHECK_CARD_ERROR(card.GenerateKeys(), CardStatus::PinRequired);
     CHECK_CARD_ERROR(card.Login("wrong"), CardStatus::WrongPin);
     CHECK_CARD_ERROR(card.GenerateKeys(), CardStatus::PinRequired);
@@ -140,14 +144,14 @@ static void test_pin_rules()
     CHECK_CARD_ERROR(card.Login("wrong"), CardStatus::PinBlocked);
     CHECK_CARD_ERROR(card.Login(kAdminPin), CardStatus::PinBlocked); // even the right PIN, now
 
-    CHECK_THROWS(SoftIssuerCard("", 4));
+    CHECK_THROWS(SimIssuerCard("", 4));
     CHECK_THROWS(SoftOpeningCard("", 4));
 }
 
 static void test_issuer_lifecycle(std::span<const OpeningKey> key_list)
 {
     std::puts("-- issuer card: blank card, key generation, key list");
-    SoftIssuerCard card(kAdminPin, 8);
+    SimIssuerCard card(kAdminPin, 8);
     const Hash any = hash_of("tape keys");
 
     // A blank card answers nothing useful and spends nothing.
@@ -159,7 +163,7 @@ static void test_issuer_lifecycle(std::span<const OpeningKey> key_list)
 
     card.Login(kAdminPin);
     const IssuerPublicKey pub = card.GenerateKeys();
-    CHECK(pub.scheme == CardSignatureScheme::SoftSlhDsaSha2_256s && pub.key.size() == kSlhDsaPublicSize);
+    CHECK(pub.scheme == CardSignatureScheme::LmsSha256 && pub.key.size() == kLmsPublicKeySize);
     CHECK(card.PublicKey() == pub);
     CHECK_CARD_ERROR(card.GenerateKeys(), CardStatus::AlreadyInitialised);
 
@@ -284,7 +288,7 @@ static void test_key_wraps(std::span<const OpeningKey> key_list)
 static void test_tape_life(std::vector<SoftOpeningCard> &cards, std::span<const OpeningKey> key_list)
 {
     std::puts("-- one tape: start, two sessions, finish");
-    SoftIssuerCard issuer = make_issuer(key_list, 16);
+    SimIssuerCard issuer = make_issuer(key_list, 16);
     const IssuerPublicKey issuer_key = issuer.PublicKey();
 
     // ·· tape start ··
@@ -504,7 +508,7 @@ static void test_tape_life(std::vector<SoftOpeningCard> &cards, std::span<const 
     CHECK(issuer.Ledger().size() == 2 && issuer.Ledger()[1].uuid == genesis2.uuid);
 
     // A changed set of opening cards means another issuer card, with its own key.
-    SoftIssuerCard issuer_b = make_issuer(new_list, 4);
+    SimIssuerCard issuer_b = make_issuer(new_list, 4);
     const TapeGenesis genesis3 = StartTape(issuer_b);
     CHECK(VerifyGenesis(genesis3));
     CHECK(VerifyGenesis(genesis)); // the old tape is untouched by the new card
@@ -644,7 +648,7 @@ public:
 static void test_foreign_wraps(std::vector<SoftOpeningCard> &cards, std::span<const OpeningKey> key_list)
 {
     std::puts("-- suites: a tape may carry a wrap for a pairing this build does not know");
-    SoftIssuerCard issuer = make_issuer(key_list, 8);
+    SimIssuerCard issuer = make_issuer(key_list, 8);
     ForeignOpeningCard foreign_card;
 
     // A tape as a later writer might start it: our three cards, and between them
@@ -735,7 +739,7 @@ static void test_foreign_wraps(std::vector<SoftOpeningCard> &cards, std::span<co
         std::vector<OpeningKey> mixed(key_list.begin(), key_list.end());
         mixed.push_back(foreign_card.key);
         // A list is loaded once, so this needs a card of its own.
-        SoftIssuerCard picky(kAdminPin, 4);
+        SimIssuerCard picky(kAdminPin, 4);
         picky.Login(kAdminPin);
         picky.GenerateKeys();
         std::vector<OpeningKey> nonsense = mixed;
@@ -760,7 +764,7 @@ static void test_issuer_supply(std::span<const OpeningKey> key_list)
 {
     std::puts("-- issuer card: signatures are held back, so what was started can always be ended");
     const Hash any = hash_of("x");
-    SoftIssuerCard issuer = make_issuer(key_list, 4);
+    SimIssuerCard issuer = make_issuer(key_list, 4);
     CHECK(issuer.Remaining() == 4 && issuer.HeldBack() == 0);
     const TapeGenesis genesis = StartTape(issuer);
     const Hash start = GenesisHash(genesis);
@@ -799,11 +803,11 @@ static void test_issuer_supply(std::span<const OpeningKey> key_list)
 
     // A tape that could never be closed is not started: one signature is not enough for one.
     {
-        SoftIssuerCard one = make_issuer(key_list, 1);
+        SimIssuerCard one = make_issuer(key_list, 1);
         CHECK_CARD_ERROR(StartTape(one), CardStatus::SupplyExhausted);
         CHECK(one.Remaining() == 1 && one.HeldBack() == 0 && one.Ledger().empty());
         // Two start a tape and close it, with no session in between.
-        SoftIssuerCard two = make_issuer(key_list, 2);
+        SimIssuerCard two = make_issuer(key_list, 2);
         const TapeGenesis empty_tape = StartTape(two);
         CHECK(two.Remaining() == 1 && two.HeldBack() == 1);
         CHECK_CARD_ERROR(BeginWriteSession(two, empty_tape, GenesisHash(empty_tape), 1, kBf),
@@ -816,7 +820,7 @@ static void test_issuer_supply(std::span<const OpeningKey> key_list)
     // Two open tapes on one card. What is held back counts every open tape and
     // every open session, whichever tape asks.
     {
-        SoftIssuerCard card = make_issuer(key_list, 8);
+        SimIssuerCard card = make_issuer(key_list, 8);
         const TapeGenesis a = StartTape(card);
         const TapeGenesis b = StartTape(card);
         CHECK(card.Remaining() == 6 && card.HeldBack() == 2);
@@ -844,7 +848,7 @@ static void test_issuer_supply(std::span<const OpeningKey> key_list)
     // A session that replaces an abandoned one takes over the signature held back
     // for it, and closing a tape with an open session gives both back.
     {
-        SoftIssuerCard card = make_issuer(key_list, 5);
+        SimIssuerCard card = make_issuer(key_list, 5);
         const TapeGenesis tape = StartTape(card);
         WriteSession stopped = BeginWriteSession(card, tape, GenesisHash(tape), 1, kBf);
         CHECK(card.Remaining() == 3 && card.HeldBack() == 2);
@@ -860,7 +864,7 @@ static void test_issuer_supply(std::span<const OpeningKey> key_list)
     CHECK(VerifyGenesis(genesis));
     CHECK(VerifySessionStart(genesis, s1.record, 1, kBf));
     CHECK(VerifyStatementSignature(issuer.PublicKey(), genesis.uuid, 1, statement1, statement_sig));
-    SoftIssuerCard stranger = make_issuer(key_list, 1);
+    SimIssuerCard stranger = make_issuer(key_list, 1);
     TapeGenesis forged = genesis;
     forged.issuer = stranger.PublicKey();
     CHECK(!VerifyGenesis(forged));
@@ -876,7 +880,7 @@ static void test_issuer_supply(std::span<const OpeningKey> key_list)
 static void test_statement_links(std::span<const OpeningKey> key_list)
 {
     std::puts("-- statements: the card links them itself; no old hash becomes the newest");
-    SoftIssuerCard issuer = make_issuer(key_list, 32);
+    SimIssuerCard issuer = make_issuer(key_list, 32);
     const TapeGenesis genesis = StartTape(issuer);
     const TapeUuid &uuid = genesis.uuid;
     const Hash start = GenesisHash(genesis);
@@ -973,7 +977,8 @@ static void test_opening_card_rules()
 
 int main()
 {
-    std::puts("== card interfaces and tape keys (software cards) ==");
+    tapir::security::testing::RequireCardSim("test_card");
+    std::puts("== card interfaces and tape keys (issuer applet in the card simulator) ==");
 
     // The client's three opening cards. Key generation happens inside each.
     std::vector<SoftOpeningCard> cards;

@@ -8,7 +8,8 @@
 #   4. libfuse 3 (>= 3.0), required.
 #   5. nlohmann/json (>= 3.0) for parsing the manifest index.
 #   6. libcrypto (OpenSSL) for SHA-256 of appended files.
-#   7. optionally OpenSSL >= 3.5 (ML-KEM, SLH-DSA) for the encryption primitives.
+#   7. optionally OpenSSL >= 3.5 (ML-KEM) for the encryption primitives.
+#   8. optionally a JDK, jCardSim and JavacardPQC, to test against the issuer applet.
 #
 # Bootstrap with:  autoreconf -i   (the C++ std macros are vendored in m4/, so
 # autoconf-archive is NOT required; pkg-config is used for the libraries).
@@ -311,7 +312,7 @@ PKG_CHECK_MODULES([CRYPTO], [libcrypto >= 1.1], [],
   [AC_MSG_ERROR([libcrypto (OpenSSL) >= 1.1 is required — install libssl-dev])])
 
 # ── 7. Encryption primitives (optional) ───────────────────────────────────────
-# src/crypto.cpp needs ML-KEM-1024 and SLH-DSA, which OpenSSL provides from 3.5.
+# src/crypto.cpp needs ML-KEM-1024, which OpenSSL provides from 3.5.
 # Built automatically when that is available; control with --enable-encryption.
 AC_ARG_ENABLE([encryption],
   [AS_HELP_STRING([--enable-encryption@<:@=auto|yes|no@:>@],
@@ -322,11 +323,41 @@ have_encryption=no
 AS_IF([test "x$enable_encryption" != "xno"],
   [PKG_CHECK_EXISTS([libcrypto >= 3.5], [have_encryption=yes], [have_encryption=no])])
 AS_IF([test "x$enable_encryption" = "xyes" && test "x$have_encryption" != "xyes"],
-  [AC_MSG_ERROR([--enable-encryption=yes needs libcrypto (OpenSSL) >= 3.5 for ML-KEM and SLH-DSA])])
+  [AC_MSG_ERROR([--enable-encryption=yes needs libcrypto (OpenSSL) >= 3.5 for ML-KEM])])
 AS_IF([test "x$have_encryption" = "xyes"],
   [AC_DEFINE([TAPIR_ENCRYPTION], [1],
      [Define if the encryption primitives are built (needs OpenSSL >= 3.5).])])
 AM_CONDITIONAL([TAPIR_ENCRYPTION], [test "x$have_encryption" = "xyes"])
+
+# ── 8. The issuer applet in a card simulator (tests only, optional) ───────────
+# The tests that need an issuer card run tapir's real issuer applet
+# (card/issuer) in the jCardSim simulator. That needs a JDK, a jCardSim jar and
+# a checkout of JavacardPQC, whose LMS the applet signs with. Without them those
+# tests skip. Nothing of this is installed or used outside `make check`.
+AC_ARG_WITH([jcardsim],
+  [AS_HELP_STRING([--with-jcardsim=JAR],
+     [jCardSim jar, to run the issuer-card tests against the applet in the simulator])],
+  [], [with_jcardsim=no])
+AC_ARG_WITH([javacard-pqc],
+  [AS_HELP_STRING([--with-javacard-pqc=DIR],
+     [checkout of JavacardPQC (github.com/hugo-hur/JavacardPQC), for the same tests])],
+  [], [with_javacard_pqc=no])
+have_card_sim=no
+AS_IF([test "x$have_encryption" = "xyes" && test "x$with_jcardsim" != "xno" && test "x$with_javacard_pqc" != "xno"],
+  [AC_PATH_PROG([JAVAC], [javac])
+   AC_PATH_PROG([JAVA], [java])
+   AS_IF([test -z "$JAVAC" || test -z "$JAVA"],
+     [AC_MSG_ERROR([--with-jcardsim needs a JDK (javac and java)])])
+   AS_IF([test -f "$with_jcardsim"], [],
+     [AC_MSG_ERROR([no jCardSim jar at $with_jcardsim])])
+   AS_IF([test -f "$with_javacard_pqc/src/com/kestosystems/javacard/pqc/Lms.java"], [],
+     [AC_MSG_ERROR([$with_javacard_pqc is not a JavacardPQC checkout])])
+   JCARDSIM_JAR=$(cd "$(dirname "$with_jcardsim")" && pwd)/$(basename "$with_jcardsim")
+   JAVACARD_PQC_DIR=$(cd "$with_javacard_pqc" && pwd)
+   have_card_sim=yes])
+AC_SUBST([JCARDSIM_JAR])
+AC_SUBST([JAVACARD_PQC_DIR])
+AM_CONDITIONAL([TAPIR_CARD_SIM], [test "x$have_card_sim" = "xyes"])
 
 AC_CONFIG_FILES([Makefile src/Makefile])
 AC_OUTPUT
@@ -350,4 +381,5 @@ AC_MSG_NOTICE([
     nlohmann/json ..... ${JSON_CFLAGS:-(default include path)}
     libcrypto ......... $CRYPTO_LIBS
     encryption ........ $have_encryption
+    issuer applet tests $have_card_sim
 ])

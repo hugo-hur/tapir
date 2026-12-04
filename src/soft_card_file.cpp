@@ -112,85 +112,11 @@ namespace tapir::security
             return std::string(spec.substr(kSoftPrefix.size()));
         }
 
-        // ── the two cards as files ───────────────────────────────────────────────────
+        // ── the opening card as a file ───────────────────────────────────────────────────
         //
         // Each command runs on the in-memory card and the new state is saved
         // before the result leaves this object. A refused command is saved as
         // well: a wrong PIN has used up a try.
-
-        class FileIssuerCard final : public IssuerCard
-        {
-        public:
-            FileIssuerCard(std::string path, Fd lock, SoftIssuerCard card)
-                : path_(std::move(path)), lock_(std::move(lock)), card_(std::move(card))
-            {
-            }
-
-            IssuerPublicKey PublicKey() override { return card_.PublicKey(); }
-            std::vector<OpeningKey> KeyList() override { return card_.KeyList(); }
-            std::uint32_t Remaining() override { return card_.Remaining(); }
-            std::uint32_t HeldBack() override { return card_.HeldBack(); }
-            std::vector<LedgerEntry> Ledger() override { return card_.Ledger(); }
-            SecureBytes<kKeySize> NameKey(const TapeUuid &uuid) override { return card_.NameKey(uuid); }
-
-            NewTapeResult NewTape(const Hash &tape_keys_hash) override
-            {
-                return Saved([&] { return card_.NewTape(tape_keys_hash); });
-            }
-            SessionGrant BeginSession(const TapeUuid &uuid, const Hash &prev, const Hash &fields_hash) override
-            {
-                return Saved([&] { return card_.BeginSession(uuid, prev, fields_hash); });
-            }
-            CardSignature EndSession(const TapeUuid &uuid, std::uint64_t generation,
-                                     const Hash &body_hash) override
-            {
-                return Saved([&] { return card_.EndSession(uuid, generation, body_hash); });
-            }
-            CardSignature Finish(const TapeUuid &uuid, const Hash &final_hash) override
-            {
-                return Saved([&] { return card_.Finish(uuid, final_hash); });
-            }
-            void Login(std::string_view admin_pin) override
-            {
-                Saved([&] {
-                    card_.Login(admin_pin);
-                    return 0;
-                });
-            }
-            void Logout() override { card_.Logout(); }
-            IssuerPublicKey GenerateKeys() override
-            {
-                return Saved([&] { return card_.GenerateKeys(); });
-            }
-            void LoadKeyList(std::span<const OpeningKey> key_list) override
-            {
-                Saved([&] {
-                    card_.LoadKeyList(key_list);
-                    return 0;
-                });
-            }
-
-        private:
-            template <typename F>
-            auto Saved(F &&command) -> decltype(command())
-            {
-                try
-                {
-                    auto result = command();
-                    WriteDurably(path_, card_.ExportState()); // before the result is released
-                    return result;
-                }
-                catch (const CardError &)
-                {
-                    WriteDurably(path_, card_.ExportState());
-                    throw;
-                }
-            }
-
-            std::string path_;
-            Fd lock_;
-            SoftIssuerCard card_;
-        };
 
         class FileOpeningCard final : public OpeningCard
         {
@@ -264,116 +190,6 @@ namespace tapir::security
 
     // ── state of the software cards as JSON ──────────────────────────────────────
 
-    std::string SoftIssuerCard::ExportState() const
-    {
-        json keys = nullptr;
-        if (keys_)
-            keys = {{"signer_secret", ToBase64(keys_->signer.secret.span())},
-                    {"signer_pub", ToBase64(keys_->signer.pub)},
-                    {"card_secret", ToBase64(keys_->card_secret.span())}};
-        json key_list = json::array();
-        for (const OpeningKey &key : key_list_)
-            key_list.push_back(KeyJson(key));
-        json tapes = json::array();
-        for (const TapeUuid &uuid : tape_order_)
-        {
-            const TapeState &t = tapes_.at(uuid);
-            tapes.push_back({{"uuid", UuidToString(uuid)},
-                             {"sessions", t.sessions},
-                             {"finished", t.finished},
-                             {"open", t.open},
-                             {"newest", ToHex(t.newest)},
-                             {"before", ToHex(t.before)}});
-        }
-        return json{
-            {"tapir_soft_card", kStateVersion},
-            {"kind", "issuer"},
-            {"warning", kWarning},
-            {"pin_sha256", ToHex(pin_.pin_hash())},
-            {"pin_tries", pin_.tries_left()},
-            {"supply", supply_},
-            {"next_number", next_number_},
-            {"keys", std::move(keys)},
-            {"key_list", std::move(key_list)},
-            {"tapes", std::move(tapes)},
-        }.dump(1);
-    }
-
-    SoftIssuerCard SoftIssuerCard::ImportState(std::string_view state)
-    {
-        const json root = json::parse(state.begin(), state.end(), nullptr, /*allow_exceptions=*/false);
-        if (root.is_discarded())
-            Malformed("not JSON");
-        bool ok = true;
-        const Fields f(&root, ok);
-        if (f.Uint<std::uint32_t>("tapir_soft_card") != static_cast<std::uint32_t>(kStateVersion) ||
-            f.String("kind") != "issuer")
-            Malformed("not an issuer card");
-
-        Hash pin_hash{};
-        f.Hex("pin_sha256", pin_hash);
-        SoftIssuerCard card("restored", f.Uint<std::uint32_t>("supply"));
-        card.pin_ = CardPin::Restore(pin_hash, f.Uint<std::uint8_t>("pin_tries"));
-        card.next_number_ = f.Uint<std::uint32_t>("next_number");
-
-        const json *keys = f.Find("keys");
-        if (keys && !keys->is_null())
-        {
-            const Fields kf(keys, ok);
-            Keys k{SlhDsaKeyPair{}, SecureBytes<kKeySize>()};
-            kf.Base64("signer_secret", k.signer.secret.span());
-            kf.Base64("signer_pub", k.signer.pub);
-            kf.Base64("card_secret", k.card_secret.span());
-            card.keys_.emplace(std::move(k));
-        }
-
-        const json *key_list = f.Find("key_list");
-        if (!key_list || !key_list->is_array())
-            ok = false;
-        else
-            for (const json &item : *key_list)
-            {
-                const Fields kf(&item, ok);
-                OpeningKey key;
-                key.suite = kf.String("suite");
-                key.mlkem = kf.Base64Var("mlkem", kMaxWrapPart);
-                key.trad = kf.Base64Var("trad", kMaxWrapPart);
-                if (!ValidSuiteName(key.suite))
-                    ok = false;
-                card.key_list_.push_back(std::move(key));
-            }
-
-        const json *tapes = f.Find("tapes");
-        if (!tapes || !tapes->is_array())
-            ok = false;
-        else
-            for (const json &item : *tapes)
-            {
-                const Fields tf(&item, ok);
-                const auto uuid = UuidFromString(tf.String("uuid"));
-                const json *finished = tf.Find("finished");
-                if (!uuid || !finished || !finished->is_boolean() || card.tapes_.contains(*uuid))
-                {
-                    ok = false;
-                    break;
-                }
-                TapeState tape;
-                tape.sessions = tf.Uint<std::uint64_t>("sessions");
-                tape.finished = finished->get<bool>();
-                tape.open = tf.Uint<std::uint64_t>("open");
-                tf.Hex("newest", tape.newest);
-                tf.Hex("before", tape.before);
-                if (tape.open > tape.sessions)
-                    ok = false;
-                card.tapes_.emplace(*uuid, tape);
-                card.tape_order_.push_back(*uuid);
-            }
-
-        if (!ok || card.next_number_ > card.supply_)
-            Malformed("a field is missing or malformed");
-        return card;
-    }
-
     std::string SoftOpeningCard::ExportState() const
     {
         return json{
@@ -424,19 +240,15 @@ namespace tapir::security
 
     std::unique_ptr<IssuerCard> OpenIssuerCard(std::string_view spec)
     {
-        const std::string path = PathOf(spec);
-        Fd lock = LockCard(path);
-        const std::string state = ReadWholeFile(path);
-        if (KindOf(state) != "issuer")
-            throw CardOpenError(path + " is not an issuer card file");
-        try
-        {
-            return std::make_unique<FileIssuerCard>(path, std::move(lock), SoftIssuerCard::ImportState(state));
-        }
-        catch (const std::runtime_error &e)
-        {
-            throw CardOpenError(path + ": " + e.what());
-        }
+        // There is no software issuer card: tapir never signs with LMS itself, and
+        // the tests run the issuer applet in a card simulator. A real card will be
+        // reached through a PC/SC reader, which this build cannot do yet.
+        if (IsSoftCardSpec(spec))
+            throw CardOpenError("'" + std::string(spec) +
+                                "': there are no software issuer cards; the issuer card is the applet on a "
+                                "smart card, and this build cannot reach a card reader yet");
+        throw CardOpenError("unknown kind of card '" + std::string(spec) +
+                            "' (this build has no issuer card it can reach yet)");
     }
 
     std::unique_ptr<OpeningCard> OpenOpeningCard(std::string_view spec)
@@ -454,17 +266,6 @@ namespace tapir::security
         {
             throw CardOpenError(path + ": " + e.what());
         }
-    }
-
-    void CreateSoftIssuerCard(const std::string &path, std::string_view admin_pin, std::uint32_t supply)
-    {
-        if (admin_pin.empty())
-            throw CardOpenError("a card PIN must not be empty");
-        SoftIssuerCard card(admin_pin, supply);
-        card.Login(admin_pin);
-        card.GenerateKeys();
-        card.Logout();
-        CreateExclusive(path, card.ExportState());
     }
 
     void CreateSoftOpeningCard(const std::string &path, std::string_view pin, std::uint32_t unwrap_limit)

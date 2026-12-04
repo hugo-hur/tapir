@@ -46,7 +46,7 @@
 namespace tapir::security
 {
     // Names the algorithms of a tape, so a later change can be told apart.
-    inline constexpr std::string_view kSchemeId = "mlkem1024-ecdh-p384-sha3-256+aes-256-gcm+slh-dsa-sha2-256s/v1";
+    inline constexpr std::string_view kSchemeId = "mlkem1024-ecdh-p384-sha3-256+aes-256-gcm+lms-sha256/v1";
 
     // First line of a header block.
     inline constexpr std::string_view kHeaderMagic = "tapir-session-v2";

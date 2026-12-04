@@ -16,12 +16,15 @@
 // deliberately small and know nothing about tar, manifests or the hybrid
 // combiner, so the on-tape format can change without replacing issued cards.
 //
-// SoftIssuerCard and SoftOpeningCard are in-memory software implementations of
-// the same commands with the same rules (PIN gate, signature supply, session
-// counters). They exist so that the whole write/verify/restore pipeline can be
-// developed and tested without hardware. They are not a security boundary: their
-// keys live in this process. A card reached over PC/SC will be a third
-// implementation of the same interfaces.
+// The issuer card is tapir's issuer applet (card/issuer), reached through card
+// commands (card_apdu.hpp). The tests run that applet in a card simulator
+// (test_sim_card.hpp); a card in a PC/SC reader will be another transport for
+// the same commands. tapir has no issuer card of its own in software: its C++
+// checks LMS signatures and never makes one.
+//
+// SoftOpeningCard is an in-memory software opening card with the rules of the
+// real one (PIN gate, unwrap limit), for development and tests. It is not a
+// security boundary: its keys live in this process.
 //
 // None of these classes is thread-safe; a card answers one command at a time.
 
@@ -82,17 +85,16 @@ namespace tapir::security
 
     // ── issuer card signatures ───────────────────────────────────────────────────
     //
-    // The real issuer applet signs with LMS, the stateful hash-based scheme of
-    // RFC 8554. What that gives the format: a key can make only a set number of
+    // The issuer applet (card/issuer) signs with LMS, the stateful hash-based
+    // scheme of RFC 8554. What that gives the format: a key can make only a set number of
     // signatures, and every signature carries its running number, so the order
     // of everything a card signed is public. The scheme is a tagged choice so a
     // tape says which one it uses.
     enum class CardSignatureScheme : std::uint8_t
     {
-        // Software card only: SLH-DSA-SHA2-256s over
-        // "tapir/v2/card-sig" ‖ 0 ‖ number ‖ message. Development and tests,
-        // until the software card is the card's own Java code in a simulator.
-        SoftSlhDsaSha2_256s = 1,
+        // 1 was the software card's stand-in signer (SLH-DSA), retired: the tests
+        // now run the issuer applet itself. A key with that number is refused.
+        //
         // The card: LMS on SHA-256, one tree (lms.hpp). The key is the 56-byte LMS
         // public key of the RFC, which names the tree height and the Winternitz
         // width. A signature is the RFC's LMS signature over the message as it
@@ -165,7 +167,15 @@ namespace tapir::security
     // SHA-256 over a tagged opening-card key: how a wrap names the card it is for.
     Hash OpeningKeyHash(const OpeningKey &key);
 
-    // SHA-256 over the client's whole key list, in order, tags included.
+    // The client's key list as bytes: u32 count, then for each key its suite and a
+    // zero byte, u32 length and the ML-KEM key, u32 length and the other key. The
+    // issuer card stores the list in this form.
+    std::vector<std::byte> KeyListBytes(std::span<const OpeningKey> key_list);
+    // The other way; empty if the bytes are not such a list.
+    std::optional<std::vector<OpeningKey>> KeyListFromBytes(std::span<const std::byte> bytes);
+
+    // SHA-256 over the client's whole key list, in order, tags included:
+    // "tapir/v2/key-list" ‖ 0 ‖ KeyListBytes(key_list).
     Hash KeyListHash(std::span<const OpeningKey> key_list);
 
     // Tape start: "tapir/v2/genesis" ‖ uuid ‖ H(key list) ‖ H(tape public key and wraps).
@@ -317,7 +327,7 @@ namespace tapir::security
         MlKemDecaps(std::span<const std::byte, kMlKemCiphertextSize> ciphertext) = 0;
     };
 
-    // ── software cards (development and tests; keys live in this process) ────────
+    // ── software opening card (development and tests; keys live in this process) ──
 
     namespace detail
     {
@@ -342,70 +352,6 @@ namespace tapir::security
             bool verified_ = false;
         };
     }
-
-    class SoftIssuerCard final : public IssuerCard
-    {
-    public:
-        // A personalised but empty card: PIN set, no keys, no key list.
-        // `supply` is the number of signatures its key will be able to make.
-        SoftIssuerCard(std::string_view admin_pin, std::uint32_t supply);
-
-        IssuerPublicKey PublicKey() override;
-        std::vector<OpeningKey> KeyList() override;
-        std::uint32_t Remaining() override;
-        std::uint32_t HeldBack() override;
-        std::vector<LedgerEntry> Ledger() override;
-        SecureBytes<kKeySize> NameKey(const TapeUuid &uuid) override;
-        NewTapeResult NewTape(const Hash &tape_keys_hash) override;
-        SessionGrant BeginSession(const TapeUuid &uuid, const Hash &prev, const Hash &fields_hash) override;
-        CardSignature EndSession(const TapeUuid &uuid, std::uint64_t generation, const Hash &body_hash) override;
-        CardSignature Finish(const TapeUuid &uuid, const Hash &final_hash) override;
-
-        void Login(std::string_view admin_pin) override;
-        void Logout() override;
-        IssuerPublicKey GenerateKeys() override;
-        void LoadKeyList(std::span<const OpeningKey> key_list) override;
-
-        // The card's whole state as JSON text, secrets included, and back. Only
-        // for keeping a software card in a file between runs (soft_card_file.hpp).
-        std::string ExportState() const;
-        static SoftIssuerCard ImportState(std::string_view state); // throws std::runtime_error if malformed
-
-    private:
-        struct Keys
-        {
-            SlhDsaKeyPair signer;
-            SecureBytes<kKeySize> card_secret; // parent of every tape's name-tag key
-        };
-        struct TapeState
-        {
-            std::uint64_t sessions = 0; // the last session number given out
-            bool finished = false;
-            std::uint64_t open = 0;     // number of the session in progress, 0 if none
-            Hash newest{};              // tape start, or the last statement signed
-            Hash before{};              // what `newest` replaced: the one step back
-        };
-
-        // True if a session or the closing may continue from `hash`.
-        static bool Continues(const TapeState &tape, const Hash &hash);
-
-        const Keys &RequireKeys() const;
-        TapeState &RequireOpenTape(const TapeUuid &uuid);
-        // Refuses (SupplyExhausted) unless `needed` signatures are left: the one
-        // about to be made plus everything held back once it has been made.
-        void RequireSupply(std::uint64_t needed, const char *what);
-        // Takes the next number from the supply, then signs. The number is spent
-        // even if signing fails afterwards: a stateful scheme must never reuse one.
-        CardSignature Sign(std::span<const std::byte> message);
-
-        detail::CardPin pin_;
-        std::uint32_t supply_;
-        std::uint32_t next_number_ = 0;
-        std::optional<Keys> keys_;
-        std::vector<OpeningKey> key_list_;
-        std::map<TapeUuid, TapeState> tapes_;
-        std::vector<TapeUuid> tape_order_; // ledger order = order of creation
-    };
 
     class SoftOpeningCard final : public OpeningCard
     {
