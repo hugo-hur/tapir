@@ -13,7 +13,7 @@ libtapir_a_SOURCES += crypto.cpp crypto.hpp lms.cpp lms.hpp card.cpp card.hpp ca
                       tape_keys.cpp tape_keys.hpp \
                       tape_format.cpp tape_format.hpp tape_manifest.cpp tape_manifest.hpp \
                       tape_stream.cpp tape_stream.hpp session_entries.cpp session_entries.hpp \
-                      encrypted_append.cpp encrypted_append.hpp \
+                      encrypted_append.cpp encrypted_append.hpp encrypted_restore.cpp encrypted_restore.hpp \
                       soft_card_file.cpp soft_card_file.hpp \
                       byte_writer.hpp json_codec.hpp
 endif
@@ -109,6 +109,14 @@ TESTS          += test_encrypted_append
 test_encrypted_append_SOURCES  = test_encrypted_append.cpp test_sim_card.hpp
 test_encrypted_append_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(CRYPTO_CFLAGS)
 test_encrypted_append_LDADD    = libtapir.a $(LIBARCHIVE_LIBS) $(CRYPTO_LIBS)
+
+# Restore from an encrypted tape: files written by the simulated writer card are
+# read back with an opening card, and every way a tape can be refused is tried.
+check_PROGRAMS += test_encrypted_restore
+TESTS          += test_encrypted_restore
+test_encrypted_restore_SOURCES  = test_encrypted_restore.cpp test_sim_card.hpp
+test_encrypted_restore_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(CRYPTO_CFLAGS)
+test_encrypted_restore_LDADD    = libtapir.a $(LIBARCHIVE_LIBS) $(CRYPTO_LIBS)
 
 # Software cards kept in files (development only): their state must survive
 # from one run to the next and never go backwards.

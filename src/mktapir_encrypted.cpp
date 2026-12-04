@@ -5,11 +5,13 @@
 
 #include "card.hpp"
 #include "encrypted_append.hpp"
+#include "encrypted_restore.hpp"
 #include "raii.hpp"
 #include "soft_card_file.hpp"
 #include "tape_format.hpp"
 #include "tape_manifest.hpp"
 #include "tar_io.hpp"
+#include "trust.hpp"
 
 #include <archive.h>
 #include <archive_entry.h>
@@ -22,6 +24,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -239,6 +244,30 @@ namespace tapir::mk
             return r == ARCHIVE_EOF;
         }
 
+        // Keep a signed manifest that could not be written to tape: the card has
+        // signed it and will not sign the same thing again. Returns the file name,
+        // or empty if it could not be saved either.
+        std::string SaveRescueCopy(const char *prefix, const std::string &manifest_json)
+        {
+            const std::string name = std::string(prefix) + std::to_string(std::time(nullptr)) + ".json";
+            std::FILE *out = std::fopen(name.c_str(), "wxb");
+            const bool saved = out && std::fwrite(manifest_json.data(), 1, manifest_json.size(), out) ==
+                                          manifest_json.size();
+            if (out && std::fclose(out) != 0)
+                return {};
+            return saved ? name : std::string();
+        }
+
+        std::string UtcTime(std::int64_t t)
+        {
+            const std::time_t tt = static_cast<std::time_t>(t);
+            std::tm tm{};
+            char buf[32] = "?";
+            if (::gmtime_r(&tt, &tm))
+                std::strftime(buf, sizeof buf, "%Y-%m-%d %H:%M", &tm);
+            return buf;
+        }
+
         void ReportCardSupply(IssuerCard &card)
         {
             const std::uint32_t left = card.Remaining();
@@ -389,6 +418,7 @@ namespace tapir::mk
 
             int data_tape_file = 0;
             bool began = false;
+            std::string signed_manifest; // set once the card has signed the session's statement
             const bool ok = tape.append_blocks(
                 [&](int fd, int tape_file) {
                     // From here on a card signature is spent, whatever happens to the write.
@@ -401,9 +431,32 @@ namespace tapir::mk
                     });
                 },
                 [&](int tape_file) {
-                    return run.Finish(static_cast<std::uint32_t>(tape_file) + 1, static_cast<std::int64_t>(std::time(nullptr)));
+                    signed_manifest =
+                        run.Finish(static_cast<std::uint32_t>(tape_file) + 1, static_cast<std::int64_t>(std::time(nullptr)));
+                    return signed_manifest;
                 },
                 data_tape_file);
+            if (!ok && !signed_manifest.empty())
+            {
+                // The data file is on tape and the card has signed its statement; only
+                // the manifest did not get written. Keep the signed copy: the card will
+                // not sign this session again, and without it the files of the data
+                // file are listed nowhere.
+                const std::string rescue = SaveRescueCopy("tapir-session-manifest-", signed_manifest);
+                std::fprintf(stderr,
+                             "mktapir: append failed: the data file is tape file %d and the card has signed\n"
+                             "         the session, but its manifest could not be written.\n",
+                             data_tape_file);
+                if (!rescue.empty())
+                    std::fprintf(stderr,
+                                 "mktapir: the signed manifest was saved as %s; keep it. It lists the\n"
+                                 "         files of tape file %d. (No command writes it back to tape yet.)\n",
+                                 rescue.c_str(), data_tape_file);
+                else
+                    std::fprintf(stderr, "mktapir: it could not be saved to a file either.\n");
+                ReportCardSupply(*card);
+                return 1;
+            }
             if (!ok)
             {
                 std::fprintf(stderr, "mktapir: append failed\n");
@@ -444,18 +497,15 @@ namespace tapir::mk
             {
                 // The card has closed the tape and will not sign for it again, so the
                 // signed manifest in hand is the only copy there will ever be. Keep it.
-                const std::string rescue = "tapir-final-manifest-" + std::to_string(std::time(nullptr)) + ".json";
-                std::FILE *out = std::fopen(rescue.c_str(), "wxb");
-                const bool saved = out && std::fwrite(final_manifest.data(), 1, final_manifest.size(), out) ==
-                                              final_manifest.size();
-                if (out)
-                    std::fclose(out);
+                const std::string rescue = SaveRescueCopy("tapir-final-manifest-", final_manifest);
                 std::fprintf(stderr,
                              "mktapir: failed to write the final manifest. The card has already closed this\n"
                              "         tape and will not sign for it again.\n");
-                if (saved)
+                if (!rescue.empty())
                     std::fprintf(stderr, "mktapir: the signed final manifest was saved as %s; keep it.\n",
                                  rescue.c_str());
+                else
+                    std::fprintf(stderr, "mktapir: it could not be saved to a file either.\n");
                 return 1;
             }
             std::fprintf(stderr, "mktapir: tape finished; final manifest written as tape file %d\n", tape_file);
@@ -469,6 +519,118 @@ namespace tapir::mk
         catch (const AppendError &e)
         {
             std::fprintf(stderr, "mktapir: %s\n", e.what());
+        }
+        return 1;
+    }
+
+    int encrypted_read(Tape &tape, const std::string &manifest_json, const ReadRequest &request)
+    {
+        try
+        {
+            // ·· what to trust: decided before the card is touched ··
+            std::ifstream in(request.trust_file, std::ios::binary);
+            if (!in)
+            {
+                std::fprintf(stderr, "mktapir: cannot read the trust file %s\n", request.trust_file.c_str());
+                return 1;
+            }
+            const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            std::string error;
+            const auto policy = ParseTrustFile(text, error);
+            if (!policy)
+            {
+                std::fprintf(stderr, "mktapir: %s: %s\n", request.trust_file.c_str(), error.c_str());
+                return 1;
+            }
+            EncryptedRestore restore(manifest_json, *policy);
+            const EncryptedManifest &m = restore.manifest();
+            std::fprintf(stderr, "mktapir: encrypted tape, volume %s, %zu session(s)%s; history verified\n",
+                         UuidToString(m.genesis.uuid).c_str(), m.groups.size(),
+                         m.final_signature ? ", finished" : "");
+            std::fprintf(stderr, "mktapir: written by writer card %s; trusted by %s\n",
+                         Hex(IssuerFingerprint(m.genesis.issuer)).c_str(), request.trust_file.c_str());
+            if (m.genesis.certificate)
+                std::fprintf(stderr, "mktapir: the writer card is certified by master card %s\n",
+                             Hex(IssuerFingerprint(m.genesis.certificate->master)).c_str());
+            if (!m.groups.empty())
+                std::fprintf(stderr, "mktapir: newest session %llu written %s UTC (by the writer's clock)\n",
+                             static_cast<unsigned long long>(m.groups.back().statement.generation),
+                             UtcTime(m.groups.back().statement.claimed_time).c_str());
+
+            // ·· the opening card ··
+            WarnIfSoftCard(request.card_spec);
+            const std::unique_ptr<OpeningCard> card = OpenOpeningCard(request.card_spec);
+            const auto pin = ReadPin("TAPIR_CARD_PIN", "PIN of the opening card");
+            if (!pin)
+                return 1;
+            card->Login(*pin);
+            restore.Unlock(*card);
+            card->Logout();
+            std::fprintf(stderr, "mktapir: tape opened; the card has %u unwrap(s) left\n", card->UnwrapsRemaining());
+
+            if (request.list_only)
+            {
+                std::uint64_t bytes = 0;
+                for (const auto &[path, file] : restore.listing())
+                {
+                    std::printf("%04o %14llu  %s  %s\n", static_cast<unsigned>(file.file.perm),
+                                static_cast<unsigned long long>(file.file.size), UtcTime(file.file.mtime).c_str(),
+                                path.c_str());
+                    bytes += file.file.size;
+                }
+                std::fprintf(stderr, "mktapir: %zu file(s), %llu byte(s)\n", restore.listing().size(),
+                             static_cast<unsigned long long>(bytes));
+                return 0;
+            }
+
+            // ·· restore, data file by data file in tape order ··
+            const std::vector<RestorePlan> plans = restore.Plan(request.paths);
+            std::error_code ec;
+            std::filesystem::create_directories(request.destination, ec);
+            RestoreOptions options;
+            options.destination = request.destination;
+            options.overwrite = request.overwrite;
+            if (request.verbose)
+                options.on_restored = [](const ListedFile &f) {
+                    std::fprintf(stderr, "    %s  %llu\n", f.file.path.c_str(),
+                                 static_cast<unsigned long long>(f.file.size));
+                };
+            std::size_t wanted = 0, restored = 0, problems = 0;
+            for (const RestorePlan &plan : plans)
+            {
+                wanted += plan.files.size();
+                std::fprintf(stderr, "mktapir: tape file %u: %zu file(s)\n", plan.data_tape_file, plan.files.size());
+                RestoreReport report;
+                if (!tape.read_tape_file(static_cast<int>(plan.data_tape_file), [&](int fd) {
+                        report = restore.RestoreDataFile(plan, fd, options);
+                        return true;
+                    }))
+                {
+                    std::fprintf(stderr, "mktapir: tape file %u cannot be read; its %zu file(s) are not restored\n",
+                                 plan.data_tape_file, plan.files.size());
+                    problems += plan.files.size();
+                    continue;
+                }
+                restored += report.restored;
+                problems += report.problems.size();
+                for (const std::string &p : report.problems)
+                    std::fprintf(stderr, "mktapir: %s\n", p.c_str());
+            }
+            std::fprintf(stderr, "mktapir: restored %zu of %zu file(s) into %s\n", restored, wanted,
+                         request.destination.c_str());
+            return problems == 0 && restored == wanted ? 0 : 1;
+        }
+        catch (const RestoreError &e)
+        {
+            std::fprintf(stderr, "mktapir: %s\n", e.what());
+        }
+        catch (const CardOpenError &e)
+        {
+            std::fprintf(stderr, "mktapir: %s\n", e.what());
+        }
+        catch (const CardError &e)
+        {
+            std::fprintf(stderr, "mktapir: the opening card refused: %s\n", e.what());
         }
         return 1;
     }

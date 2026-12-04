@@ -41,21 +41,24 @@ namespace tapir
             }
             return "unknown";
         }
+    } // namespace
 
-        std::string Describe(const ManifestResult &result)
+    std::string DescribeManifestResult(const ManifestResult &result)
+    {
+        const std::string where = "session " + std::to_string(result.group + 1) + ": ";
+        switch (result.status)
         {
-            const std::string where = "session " + std::to_string(result.group + 1) + ": ";
-            switch (result.status)
-            {
-            case ManifestStatus::Ok: return "ok";
-            case ManifestStatus::BadEntriesHash: return where + "its file list is not the one it signed for";
-            case ManifestStatus::BadTagsHash: return where + "its name tags are not the ones it signed for";
-            case ManifestStatus::BadEncapsulation: return where + "its key material is not the one it signed for";
-            case ManifestStatus::BadChain: return Describe(result.chain.status);
-            }
-            return "unknown";
+        case ManifestStatus::Ok: return "ok";
+        case ManifestStatus::BadEntriesHash: return where + "its file list is not the one it signed for";
+        case ManifestStatus::BadTagsHash: return where + "its name tags are not the ones it signed for";
+        case ManifestStatus::BadEncapsulation: return where + "its key material is not the one it signed for";
+        case ManifestStatus::BadChain: return Describe(result.chain.status);
         }
+        return "unknown";
+    }
 
+    namespace
+    {
         // "/a/b/c" for member name "a/b/c": the form name tags are computed over.
         std::string TagPath(std::string_view member) { return "/" + std::string(member); }
 
@@ -92,7 +95,7 @@ namespace tapir
                                   ? "the newest manifest on this tape is an encrypted one but is damaged"
                                   : "the newest manifest on this tape is not that of an encrypted tape");
         if (const ManifestResult result = VerifyManifest(*parsed); !result)
-            throw AppendError("the tape's history does not verify: " + Describe(result));
+            throw AppendError("the tape's history does not verify: " + DescribeManifestResult(result));
         if (parsed->final_signature)
             throw AppendError("this tape has been finished; nothing can be added to it");
         try
@@ -358,7 +361,7 @@ namespace tapir
             throw AppendError(std::string("the issuer card refused to finish the tape: ") + e.what());
         }
         if (const ManifestResult result = VerifyManifest(manifest); !result)
-            throw AppendError("the finished tape does not verify: " + Describe(result));
+            throw AppendError("the finished tape does not verify: " + DescribeManifestResult(result));
         return ManifestToJson(manifest);
     }
 

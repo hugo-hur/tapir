@@ -653,6 +653,42 @@ static int do_finish(const std::string &dev, int mbf, bool verbose, const CryptO
 #endif
 }
 
+// list / restore: read an encrypted tape with an opening card. Reads only; the
+// tape is never written.
+static int do_read(const std::string &dev, int mbf, bool verbose, const std::string &card,
+                   const std::string &trust, const std::string &dest, bool overwrite, bool list_only,
+                   const std::vector<std::string> &paths)
+{
+#ifdef TAPIR_ENCRYPTION
+    Tape tape(dev, mbf);
+    tape.set_verbose(verbose);
+    ManifestSearch found;
+    if (!find_index(tape, found))
+        return 1;
+    if (found.result != ManifestSearch::Result::Found || !mk::is_encrypted_manifest(found.manifest))
+    {
+        std::fprintf(stderr, "mktapir: %s applies to encrypted tapes only; no encrypted manifest found\n",
+                     list_only ? "list" : "restore");
+        return 1;
+    }
+    mk::ReadRequest request;
+    request.card_spec = card;
+    request.trust_file = trust;
+    request.paths = paths;
+    if (!dest.empty())
+        request.destination = dest;
+    request.list_only = list_only;
+    request.overwrite = overwrite;
+    request.verbose = verbose;
+    return mk::encrypted_read(tape, found.manifest, request);
+#else
+    (void)dev; (void)mbf; (void)verbose; (void)card; (void)trust; (void)dest; (void)overwrite; (void)list_only;
+    (void)paths;
+    std::fprintf(stderr, "mktapir: this build has no encryption support (it needs OpenSSL 3.5 or newer)\n");
+    return 1;
+#endif
+}
+
 static void usage(const char *argv0)
 {
     std::fprintf(stderr,
@@ -690,10 +726,19 @@ static void usage(const char *argv0)
                  "      before anything is written, unless --replace is given.\n"
                  "  %s finish <tape-device> --card <card>\n"
                  "      Close the tape for good; nothing can be added afterwards.\n"
+                 "  %s list <tape-device> --card <opening-card> --trust <file>\n"
+                 "  %s restore <tape-device> --card <opening-card> --trust <file> [-C <dir>] [--overwrite] [<path>...]\n"
+                 "      Read the tape with one of the client's opening cards (its PIN from\n"
+                 "      TAPIR_CARD_PIN or typed). The history is verified and the writer card\n"
+                 "      checked against the trust file (lines 'master <fp>', 'writer <fp>',\n"
+                 "      'revoked <fp>') before the card is asked; opening costs the card one\n"
+                 "      unwrap. restore puts the files, or the given files and directories, into\n"
+                 "      <dir> (default: here); a file is put in place only once it matches the\n"
+                 "      signed file list. Existing files are kept unless --overwrite.\n"
                  "  %s card ...\n"
                  "      Make and inspect software cards (development only); see `%s card`.\n"
                  "  <card> is a card spec such as soft:<path>.\n",
-                 argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0);
+                 argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0);
 }
 
 int main(int argc, char **argv)
@@ -820,6 +865,42 @@ int main(int argc, char **argv)
             return 2;
         }
         return do_finish(opts.device, opts.mbf, opts.verbose, crypt);
+    }
+
+    if (argc >= 3 && (std::strcmp(argv[1], "list") == 0 || std::strcmp(argv[1], "restore") == 0))
+    {
+        const bool list_only = std::strcmp(argv[1], "list") == 0;
+        TapeOpts opts;
+        opts.device = argv[2];
+        std::string card, trust, dest;
+        bool overwrite = false;
+        std::vector<std::string> paths;
+        auto extra = [&](const char *a, int &i, int argc, char **argv) -> bool {
+            if (std::strcmp(a, "--card") == 0 && i + 1 < argc) { card = argv[++i]; return true; }
+            if (std::strcmp(a, "--trust") == 0 && i + 1 < argc) { trust = argv[++i]; return true; }
+            if (list_only)
+                return false;
+            if ((std::strcmp(a, "-C") == 0 || std::strcmp(a, "--directory") == 0) && i + 1 < argc)
+            {
+                dest = argv[++i];
+                return true;
+            }
+            if (std::strcmp(a, "--overwrite") == 0) { overwrite = true; return true; }
+            if (a[0] != '-') { paths.emplace_back(a); return true; }
+            return false;
+        };
+        if (!parse_tape_opts(argc, argv, 3, opts, argv[0], extra))
+        {
+            usage(argv[0]);
+            return 2;
+        }
+        if (opts.device.rfind("/dev/", 0) != 0 || card.empty() || trust.empty())
+        {
+            std::fprintf(stderr, "mktapir: %s needs <tape-device>, --card <opening-card> and --trust <file>\n",
+                         argv[1]);
+            return 2;
+        }
+        return do_read(opts.device, opts.mbf, opts.verbose, card, trust, dest, overwrite, list_only, paths);
     }
 
     if (argc >= 2 && std::strcmp(argv[1], "card") == 0)

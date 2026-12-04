@@ -127,6 +127,9 @@ namespace tapir
         bool finished_ = false;
     };
 
+    // Why a manifest failed VerifyManifest, in words for the person running the tool.
+    std::string DescribeManifestResult(const security::ManifestResult &result);
+
     // Start an encrypted tape with the issuer card's current key list and return
     // the tape-start manifest as JSON, to be written as the first tape file. Uses
     // ONE signature of the card and adds the tape to its ledger. Throws AppendError

@@ -81,7 +81,7 @@ namespace tapir::security
         switch (status)
         {
         case TrustStatus::Ok:
-            return "the tape's writer card is certified by a trusted master card";
+            return "the tape's writer card is trusted";
         case TrustStatus::NothingTrusted:
             return "no master card and no writer card is trusted (the trust file names none)";
         case TrustStatus::UntrustedMaster:

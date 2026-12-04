@@ -204,6 +204,13 @@ namespace tapir
         // and rollback). Returns false if the tape file is not a tapir manifest.
         bool read_manifest_at(int tape_file, std::string &out);
 
+        // Read tape file `tape_file` from its first block: positions there, opens
+        // the drive for reading and hands the descriptor to `read`, whose every
+        // read() returns one tape block (0 at the filemark). Afterwards the tape is
+        // at the start of the next tape file, however far `read` got. False if the
+        // tape could not be positioned or opened, or `read` returned false.
+        bool read_tape_file(int tape_file, const std::function<bool(int fd)> &read);
+
         // The newest index on the tape (see ManifestSearch). Reads the last tape
         // file first, as read_latest_manifest does; only if that is not a readable
         // index does it walk back. Everything that is about to add to a tape uses

@@ -452,6 +452,24 @@ namespace tapir
         return ok;
     }
 
+    bool Tape::read_tape_file(int tape_file, const std::function<bool(int fd)> &read)
+    {
+        if (!position_data(tape_file))
+            return false;
+        bool ok = false;
+        {
+            Fd fd(::open(dev_.c_str(), O_RDONLY));
+            if (!fd.valid())
+                return false;
+            ok = read(fd.get());
+        }
+        // A read that stopped inside the tape file leaves the tape there; step to
+        // the start of the next one, as plan_seek assumes the start of a file.
+        if (file_number() == tape_file && !fsf(1))
+            current_file_ = -1;
+        return ok;
+    }
+
     bool Tape::read_manifest_at(int tape_file, std::string &out)
     {
         if (!position_data(tape_file))

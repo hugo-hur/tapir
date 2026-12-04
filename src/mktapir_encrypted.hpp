@@ -46,6 +46,24 @@ namespace tapir::mk
     // Close an encrypted tape for good.
     int encrypted_finish(Tape &tape, const std::string &manifest_json, const std::string &card_spec);
 
+    // What `list` and `restore` ask for.
+    struct ReadRequest
+    {
+        std::string card_spec;          // the opening card
+        std::string trust_file;         // which writer and master cards to trust (trust.hpp)
+        std::vector<std::string> paths; // restore: files or directories in the archive; empty = everything
+        std::string destination = ".";  // restore: where the files go
+        bool list_only = false;
+        bool overwrite = false;
+        bool verbose = false;
+    };
+
+    // List or restore the files of an encrypted tape. `manifest_json` is its
+    // newest manifest. The history and the trust file are checked before the
+    // opening card is asked for its PIN; opening the tape costs the card one
+    // unwrap of its lifetime supply.
+    int encrypted_read(Tape &tape, const std::string &manifest_json, const ReadRequest &request);
+
 } // namespace tapir::mk
 
 #endif // TAPIR_MKTAPIR_ENCRYPTED_HPP

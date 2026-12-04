@@ -66,6 +66,13 @@ namespace tapir
         ~Fd() { reset(); }
         int get() const { return fd_; }
         bool valid() const { return fd_ >= 0; }
+        // Give up ownership, so the caller can close() it and see the result.
+        int release() noexcept
+        {
+            const int fd = fd_;
+            fd_ = -1;
+            return fd;
+        }
         void reset()
         {
             if (fd_ >= 0)
