@@ -71,6 +71,7 @@ namespace tapir::security
         NoOpenSession,      // issuer card: EndSession for a session that is not the open one
         UnwrapLimitReached, // opening card: its lifetime number of unwraps is used up
         InvalidArgument,    // e.g. a P-384 point that is not on the curve
+        NotCertified,       // issuer card: no master card has certified it
     };
 
     class CardError : public std::runtime_error
@@ -125,6 +126,34 @@ namespace tapir::security
     // False for a wrong signature, message, number or key, and for an unknown scheme.
     [[nodiscard]] bool VerifyCardSignature(const IssuerPublicKey &key, std::span<const std::byte> message,
                                            const CardSignature &signature);
+
+    // ── issuer certificates ──────────────────────────────────────────────────────
+    //
+    // A master card vouches for an issuer (writer) card by signing
+    //   "tapir/v2/issuer-cert" ‖ 0 ‖ u8(writer scheme) ‖ u32(key length) ‖ writer key ‖ key-list hash.
+    // So a certificate names one writer card and the one client key list that card
+    // serves. A client trusts the fingerprints of one or more master cards
+    // (trust.hpp) instead of every writer card. The master key is tagged with its
+    // scheme like any card key, so a master that signs some other way (a PKCS#11
+    // device with HSS or ML-DSA, say) needs one more case in VerifyCardSignature
+    // and no change to the format.
+    std::vector<std::byte> IssuerCertMessage(const IssuerPublicKey &writer, const Hash &key_list_hash);
+
+    struct IssuerCertificate
+    {
+        IssuerPublicKey master;
+        CardSignature signature; // over IssuerCertMessage(writer, key list hash)
+        friend bool operator==(const IssuerCertificate &, const IssuerCertificate &) = default;
+    };
+
+    // True if `cert` is the master's signature for exactly this writer key and key list.
+    [[nodiscard]] bool VerifyIssuerCertificate(const IssuerCertificate &cert, const IssuerPublicKey &writer,
+                                               const Hash &key_list_hash);
+
+    // The certificate as the issuer card stores it:
+    // u8 master scheme ‖ u32 length ‖ master key ‖ u32 signature number ‖ u32 length ‖ signature.
+    std::vector<std::byte> IssuerCertificateBytes(const IssuerCertificate &cert);
+    std::optional<IssuerCertificate> IssuerCertificateFromBytes(std::span<const std::byte> bytes);
 
     // ── opening-card public keys ─────────────────────────────────────────────────
     //
@@ -288,6 +317,10 @@ namespace tapir::security
         // BeginSession). An open session is abandoned.
         virtual CardSignature Finish(const TapeUuid &uuid, const Hash &final_hash) = 0;
 
+        // The certificate a master card made for this card (IssuerCertificateBytes),
+        // as loaded; empty if none. No PIN: a certificate is public.
+        virtual std::vector<std::byte> Certificate() = 0;
+
         // ·· administration: only after Login ··
 
         virtual void Login(std::string_view admin_pin) = 0;
@@ -297,6 +330,28 @@ namespace tapir::security
         // Load the client's key list. Once: a card that holds a list refuses every
         // later load, so a new or replaced opening card means a new issuer card.
         virtual void LoadKeyList(std::span<const OpeningKey> key_list) = 0;
+        // Store this card's certificate. Once. The card keeps the bytes as they
+        // are; StartTape checks them before a tape is started.
+        virtual void LoadCertificate(std::span<const std::byte> certificate) = 0;
+    };
+
+    // ── a master card ────────────────────────────────────────────────────────────
+    //
+    // The provider's root: kept offline, it only certifies issuer cards. One or
+    // two of them per provider; a client trusts their fingerprints.
+    class MasterCard
+    {
+    public:
+        virtual ~MasterCard() = default;
+
+        virtual IssuerPublicKey PublicKey() = 0;
+        virtual std::uint32_t Remaining() = 0;
+
+        virtual void Login(std::string_view admin_pin) = 0;
+        virtual void Logout() = 0;
+        virtual IssuerPublicKey GenerateKeys() = 0;
+        // Sign a certificate for `writer`, serving the key list with this hash. After Login.
+        virtual IssuerCertificate Certify(const IssuerPublicKey &writer, const Hash &key_list_hash) = 0;
     };
 
     // ── an opening card ──────────────────────────────────────────────────────────

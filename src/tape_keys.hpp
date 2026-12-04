@@ -86,12 +86,19 @@ namespace tapir::security
         Hash key_list_hash{};
         TapeKeys keys;
         CardSignature signature; // over GenesisMessage(uuid, key_list_hash, TapeKeysHash(keys))
+        IssuerCertificate certificate; // a master card's, for `issuer` and `key_list_hash`
     };
 
-    // Start a tape with the issuer card's current key list. Verifies the card's
-    // signature before returning; throws CryptoError if it does not check out.
+    // Start a tape with the issuer card's current key list. The card must hold a
+    // certificate for itself and that list (CardError NotCertified if it has
+    // none, CryptoError if it does not fit); this is checked before any
+    // signature is spent. Verifies the card's signature before returning;
+    // throws CryptoError if it does not check out.
     TapeGenesis StartTape(IssuerCard &issuer);
 
+    // The writer card's signature on the tape start, and that the certificate is
+    // a master's signature for that card and key list. Which masters to trust is
+    // the reader's choice: VerifyTrust (trust.hpp).
     [[nodiscard]] bool VerifyGenesis(const TapeGenesis &genesis);
 
     // The hash the first session continues from (its `prev`).

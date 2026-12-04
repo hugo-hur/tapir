@@ -30,6 +30,7 @@
 
 using namespace tapir::security;
 using tapir::security::testing::SimIssuerCard;
+using tapir::security::testing::CertifyIssuer;
 
 static int g_pass = 0, g_fail = 0;
 
@@ -494,6 +495,7 @@ static void test_tape()
     issuer.Login(kAdminPin);
     issuer.GenerateKeys();
     issuer.LoadKeyList(key_list);
+    CertifyIssuer(issuer, kAdminPin);
     issuer.Logout();
 
     constexpr std::uint32_t bf = 20;

@@ -15,6 +15,7 @@
 #include "crypto.hpp"
 #include "tape_format.hpp"
 #include "tape_keys.hpp"
+#include "trust.hpp"
 
 #include <algorithm>
 #include <array>
@@ -31,6 +32,7 @@
 
 using namespace tapir::security;
 using tapir::security::testing::SimIssuerCard;
+using tapir::security::testing::CertifyIssuer;
 
 static int g_pass = 0, g_fail = 0;
 
@@ -87,6 +89,7 @@ static SimIssuerCard make_issuer(std::span<const OpeningKey> key_list, std::uint
     card.Login(kAdminPin);
     card.GenerateKeys();
     card.LoadKeyList(key_list);
+    CertifyIssuer(card, kAdminPin);
     card.Logout();
     return card;
 }
@@ -667,6 +670,7 @@ static void test_foreign_wraps(std::vector<SoftOpeningCard> &cards, std::span<co
     const IssuerCard::NewTapeResult started = issuer.NewTape(TapeKeysHash(genesis.keys));
     genesis.uuid = started.uuid;
     genesis.signature = started.genesis_signature;
+    genesis.certificate = *IssuerCertificateFromBytes(issuer.Certificate());
 
     // The tape-start signature covers the foreign wrap: it is hashed without being understood.
     CHECK(VerifyGenesis(genesis));
@@ -750,6 +754,7 @@ static void test_foreign_wraps(std::vector<SoftOpeningCard> &cards, std::span<co
         CHECK_CARD_ERROR(picky.LoadKeyList(nonsense), CardStatus::InvalidArgument);
         CHECK(picky.KeyList().empty()); // a refused list changes nothing, and uses up nothing
         picky.LoadKeyList(mixed);
+        CertifyIssuer(picky, kAdminPin);
         CHECK(picky.KeyList() == mixed);
         picky.Logout();
 
@@ -975,6 +980,177 @@ static void test_opening_card_rules()
     CHECK_CARD_ERROR(UnwrapTapeKey(card, keys), CardStatus::UnwrapLimitReached);
 }
 
+static std::string hex_of(std::span<const std::byte> b)
+{
+    static const char digits[] = "0123456789abcdef";
+    std::string s;
+    for (const std::byte x : b)
+    {
+        s.push_back(digits[std::to_integer<unsigned>(x) >> 4]);
+        s.push_back(digits[std::to_integer<unsigned>(x) & 15]);
+    }
+    return s;
+}
+
+static void test_certificates(std::span<const OpeningKey> key_list)
+{
+    std::puts("-- certificates: a master card vouches for each writer card; clients trust masters");
+    using tapir::security::testing::SimMasterCard;
+    using tapir::security::testing::TestMaster;
+    MasterCard &master_a = TestMaster();
+    SimMasterCard master_b("master-b-1618", 4);
+    master_b.Login("master-b-1618");
+    master_b.GenerateKeys();
+    CHECK(master_b.PublicKey().scheme == CardSignatureScheme::LmsSha256);
+    CHECK(IssuerFingerprint(master_b.PublicKey()) != IssuerFingerprint(master_a.PublicKey()));
+
+    // A master card certifies only after its PIN, and each certificate costs one signature.
+    {
+        SimMasterCard locked("master-c-1414", 4);
+        locked.Login("master-c-1414");
+        const IssuerPublicKey key = locked.GenerateKeys();
+        locked.Logout();
+        CHECK_CARD_ERROR(locked.Certify(key, Hash{}), CardStatus::PinRequired);
+        CHECK(locked.Remaining() == 4);
+        locked.Login("master-c-1414");
+        const IssuerCertificate c = locked.Certify(key, Hash{});
+        CHECK(c.signature.number == 0 && locked.Remaining() == 3 && c.master == key);
+        CHECK(VerifyIssuerCertificate(c, key, Hash{}));
+    }
+
+    // The roles do not mix: a master card starts no tape, an issuer card certifies nothing.
+    {
+        using tapir::security::testing::SimTransport;
+        auto as_master = std::make_unique<SimTransport>();
+        as_master->Install(kAdminPin, 4, 1);
+        ApduIssuerCard master_as_issuer(std::move(as_master));
+        master_as_issuer.Login(kAdminPin);
+        master_as_issuer.GenerateKeys();
+        CHECK_THROWS(master_as_issuer.LoadKeyList(key_list));
+        CHECK_THROWS(master_as_issuer.NewTape(Hash{}));
+        auto as_issuer = std::make_unique<SimTransport>();
+        as_issuer->Install(kAdminPin, 4, 0);
+        ApduMasterCard issuer_as_master(std::move(as_issuer));
+        issuer_as_master.Login(kAdminPin);
+        const IssuerPublicKey k = issuer_as_master.GenerateKeys();
+        CHECK_THROWS(issuer_as_master.Certify(k, Hash{}));
+        CHECK(issuer_as_master.Remaining() == 4);
+    }
+
+    // A writer card no master vouches for starts no tape, and spends nothing.
+    SimIssuerCard bare(kAdminPin, 4);
+    bare.Login(kAdminPin);
+    bare.GenerateKeys();
+    bare.LoadKeyList(key_list);
+    CHECK(bare.Certificate().empty());
+    CHECK_CARD_ERROR(StartTape(bare), CardStatus::NotCertified);
+    CHECK(bare.Remaining() == 4 && bare.Ledger().empty());
+
+    // A certificate for another card, or for another key list, does not fit: refused before a signature.
+    {
+        SimIssuerCard wrong_card(kAdminPin, 4);
+        wrong_card.Login(kAdminPin);
+        wrong_card.GenerateKeys();
+        wrong_card.LoadKeyList(key_list);
+        const IssuerCertificate for_bare = master_a.Certify(bare.PublicKey(), KeyListHash(key_list));
+        wrong_card.LoadCertificate(IssuerCertificateBytes(for_bare));
+        CHECK_THROWS(StartTape(wrong_card));
+        CHECK(wrong_card.Remaining() == 4);
+        CHECK_CARD_ERROR(wrong_card.LoadCertificate(IssuerCertificateBytes(for_bare)), CardStatus::AlreadyInitialised);
+    }
+    {
+        SimIssuerCard wrong_list(kAdminPin, 4);
+        wrong_list.Login(kAdminPin);
+        wrong_list.GenerateKeys();
+        wrong_list.LoadKeyList(key_list);
+        const IssuerCertificate other_list =
+            master_a.Certify(wrong_list.PublicKey(), KeyListHash(key_list.first(1)));
+        wrong_list.Logout();
+        CHECK_CARD_ERROR(wrong_list.LoadCertificate(IssuerCertificateBytes(other_list)), CardStatus::PinRequired);
+        wrong_list.Login(kAdminPin);
+        wrong_list.LoadCertificate(IssuerCertificateBytes(other_list));
+        CHECK_THROWS(StartTape(wrong_list));
+        CHECK(wrong_list.Remaining() == 4);
+    }
+
+    // Two writer cards, each certified by one of the two masters.
+    SimIssuerCard writer_a = make_issuer(key_list, 8); // certified by master A (make_issuer)
+    SimIssuerCard writer_b(kAdminPin, 8);
+    writer_b.Login(kAdminPin);
+    writer_b.GenerateKeys();
+    writer_b.LoadKeyList(key_list);
+    CertifyIssuer(writer_b, kAdminPin, master_b);
+    writer_b.Logout();
+    const TapeGenesis tape_a = StartTape(writer_a);
+    const TapeGenesis tape_b = StartTape(writer_b);
+    CHECK(tape_a.certificate.master == master_a.PublicKey() && tape_b.certificate.master == master_b.PublicKey());
+    CHECK(VerifyGenesis(tape_a) && VerifyGenesis(tape_b));
+
+    const Hash fp_a = IssuerFingerprint(master_a.PublicKey());
+    const Hash fp_b = IssuerFingerprint(master_b.PublicKey());
+    TrustPolicy both{{fp_a, fp_b}, {}};
+    CHECK(VerifyTrust(tape_a, both) == TrustStatus::Ok);
+    CHECK(VerifyTrust(tape_b, both) == TrustStatus::Ok);
+    TrustPolicy only_a{{fp_a}, {}};
+    CHECK(VerifyTrust(tape_a, only_a) == TrustStatus::Ok);
+    CHECK(VerifyTrust(tape_b, only_a) == TrustStatus::UntrustedMaster);
+    CHECK(VerifyTrust(tape_a, TrustPolicy{}) == TrustStatus::NoTrustedMaster);
+    TrustPolicy revoked{{fp_a, fp_b}, {IssuerFingerprint(writer_a.PublicKey())}};
+    CHECK(VerifyTrust(tape_a, revoked) == TrustStatus::RevokedWriter);
+    CHECK(VerifyTrust(tape_b, revoked) == TrustStatus::Ok);
+
+    // Tampering: each is caught, and by the right check.
+    {
+        TapeGenesis g = tape_a;
+        g.certificate.signature.bytes[100] ^= std::byte{0x01};
+        CHECK(VerifyTrust(g, both) == TrustStatus::BadCertificate && !VerifyGenesis(g));
+        g = tape_b;
+        g.certificate = tape_a.certificate; // master A's certificate is for writer A, not writer B
+        CHECK(VerifyTrust(g, both) == TrustStatus::BadCertificate);
+        g = tape_a;
+        g.key_list_hash[0] ^= std::byte{0x01}; // another client's list
+        CHECK(VerifyTrust(g, both) == TrustStatus::BadCertificate);
+        g = tape_a;
+        g.signature.bytes[200] ^= std::byte{0x01};
+        CHECK(VerifyTrust(g, both) == TrustStatus::BadGenesis);
+        g = tape_a;
+        g.issuer = writer_b.PublicKey(); // writer B's key with writer A's certificate and signature
+        CHECK(VerifyTrust(g, both) == TrustStatus::BadCertificate);
+    }
+
+    // The certificate travels with the tape start, through JSON, and is required there.
+    {
+        const auto back = GenesisFromJson(GenesisToJson(tape_b));
+        CHECK(back && back->certificate == tape_b.certificate && VerifyTrust(*back, both) == TrustStatus::Ok);
+        std::string json = GenesisToJson(tape_b);
+        const auto at = json.find("\"issuer_cert\"");
+        CHECK(at != std::string::npos);
+        json.replace(at, 13, "\"issuer_cerT\"");
+        CHECK(!GenesisFromJson(json));
+        CHECK(IssuerCertificateFromBytes(IssuerCertificateBytes(tape_b.certificate)) == tape_b.certificate);
+        auto cut = IssuerCertificateBytes(tape_b.certificate);
+        cut.pop_back();
+        CHECK(!IssuerCertificateFromBytes(cut));
+        CHECK(!IssuerCertificateFromBytes({}));
+    }
+
+    // The trust file.
+    {
+        std::string error;
+        const std::string text = "# provider masters\n\nmaster " + hex_of(fp_a) + "\n  master\t" + hex_of(fp_b) +
+                                 "  \r\nrevoked " + hex_of(IssuerFingerprint(writer_a.PublicKey())) + "\n";
+        const auto policy = ParseTrustFile(text, error);
+        CHECK(policy && policy->masters.size() == 2 && policy->revoked.size() == 1);
+        CHECK(policy && VerifyTrust(tape_a, *policy) == TrustStatus::RevokedWriter &&
+              VerifyTrust(tape_b, *policy) == TrustStatus::Ok);
+        CHECK(!ParseTrustFile("master 1234\n", error) && error.find("line 1") != std::string::npos);
+        CHECK(!ParseTrustFile("# ok\ntrusted " + hex_of(fp_a) + "\n", error) && error.find("line 2") != std::string::npos);
+        CHECK(!ParseTrustFile("master " + hex_of(fp_a).substr(1) + "x\n", error));
+        const auto empty = ParseTrustFile("# nothing\n", error);
+        CHECK(empty && empty->masters.empty());
+    }
+}
+
 int main()
 {
     tapir::security::testing::RequireCardSim("test_card");
@@ -998,6 +1174,7 @@ int main()
     test_tape_life(cards, key_list);
     test_issuer_supply(key_list);
     test_statement_links(key_list);
+    test_certificates(key_list);
     test_opening_card_rules();
 
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);

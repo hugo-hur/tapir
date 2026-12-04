@@ -32,10 +32,14 @@ namespace tapir::security
             kInsGenerateStep = 0x34,
             kInsLoadKeyList = 0x36,
             kInsLoadKeyListEnd = 0x38,
+            kInsCertify = 0x40,
+            kInsCertificate = 0x42,
+            kInsLoadCertificate = 0x44,
+            kInsLoadCertificateEnd = 0x46,
             kInsRead = 0xB0,
         };
         constexpr std::uint8_t kCla = 0x80;
-        constexpr std::size_t kPiece = 200; // bytes of the key list per command
+        constexpr std::size_t kPiece = 200; // bytes per command when loading a key list or certificate
 
         std::uint16_t U16(std::span<const std::byte> b, std::size_t off)
         {
@@ -105,7 +109,9 @@ namespace tapir::security
             case 0x6983:
                 throw CardError(CardStatus::PinBlocked, "card: the PIN is blocked");
             case 0x6a80:
-                throw CardError(CardStatus::InvalidArgument, std::string("issuer card: refused the data to ") + what);
+                throw CardError(CardStatus::InvalidArgument, std::string("card: refused the data to ") + what);
+            case 0x6d00:
+                throw std::runtime_error(std::string("card: this card's role cannot ") + what);
             default:
             {
                 char hex[8];
@@ -116,18 +122,19 @@ namespace tapir::security
         }
     } // namespace
 
-    ApduIssuerCard::ApduIssuerCard(std::unique_ptr<ApduTransport> transport) : transport_(std::move(transport))
+    // ── the channel ──────────────────────────────────────────────────────────────
+
+    ApduChannel::ApduChannel(std::unique_ptr<ApduTransport> transport) : transport_(std::move(transport))
     {
         if (!transport_)
-            throw std::invalid_argument("ApduIssuerCard needs a transport");
+            throw std::invalid_argument("a card needs a transport");
     }
 
-    std::vector<std::byte> ApduIssuerCard::Command(std::uint8_t ins, std::uint16_t p1p2,
-                                                   std::span<const std::byte> data, bool want_answer,
-                                                   const char *what)
+    std::vector<std::byte> ApduChannel::Command(std::uint8_t ins, std::uint16_t p1p2, std::span<const std::byte> data,
+                                                bool want_answer, const char *what)
     {
         if (data.size() > 255)
-            throw std::logic_error("issuer card: command data longer than one short APDU");
+            throw std::logic_error("card: command data longer than one short APDU");
         std::vector<std::byte> apdu{std::byte{kCla}, std::byte{ins}, static_cast<std::byte>(p1p2 >> 8),
                                     static_cast<std::byte>(p1p2 & 0xff)};
         if (!data.empty())
@@ -147,7 +154,7 @@ namespace tapir::security
         return answer;
     }
 
-    std::vector<std::byte> ApduIssuerCard::ReadOutput(std::span<const std::byte> length_answer, const char *what)
+    std::vector<std::byte> ApduChannel::ReadOutput(std::span<const std::byte> length_answer, const char *what)
     {
         NeedSize(length_answer, 2, what);
         const std::size_t total = U16(length_answer, 0);
@@ -163,24 +170,69 @@ namespace tapir::security
         return out;
     }
 
-    ApduIssuerCard::Status ApduIssuerCard::GetStatus()
+    void ApduChannel::Load(std::uint8_t ins, std::uint8_t end_ins, std::span<const std::byte> bytes, const char *what)
     {
-        const auto a = Command(kInsStatus, 0, {}, true, "report its status");
-        NeedSize(a, 10, "report its status");
-        return Status{U16(a, 0), U16(a, 2), U16(a, 4), U16(a, 6)};
+        if (bytes.size() > 0x7fff)
+            throw CardError(CardStatus::InvalidArgument, std::string("card: too long to ") + what);
+        // Offset 0 starts again, so a load that broke off can simply be repeated.
+        for (std::size_t off = 0; off < bytes.size(); off += kPiece)
+        {
+            const std::size_t n = std::min(kPiece, bytes.size() - off);
+            Command(ins, static_cast<std::uint16_t>(off), bytes.subspan(off, n), false, what);
+        }
+        Command(end_ins, 0, {}, false, what);
     }
 
-    IssuerPublicKey ApduIssuerCard::PublicKey()
+    ApduChannel::Status ApduChannel::GetStatus()
+    {
+        const auto a = Command(kInsStatus, 0, {}, true, "report its status");
+        NeedSize(a, 12, "report its status");
+        return Status{U16(a, 0), U16(a, 2), U16(a, 4), U16(a, 6), a[11] != std::byte{0}};
+    }
+
+    IssuerPublicKey ApduChannel::PublicKey()
     {
         auto a = Command(kInsPublicKey, 0, {}, true, "give its public key");
         NeedSize(a, kLmsPublicKeySize, "give its public key");
         return IssuerPublicKey{CardSignatureScheme::LmsSha256, std::move(a)};
     }
 
+    void ApduChannel::Login(std::string_view pin)
+    {
+        if (pin.size() > 255)
+            throw CardError(CardStatus::WrongPin, "card: wrong PIN");
+        const auto *p = reinterpret_cast<const std::byte *>(pin.data());
+        Command(kInsLogin, 0, std::span<const std::byte>(p, pin.size()), false, "log in");
+    }
+
+    void ApduChannel::Logout() { Command(kInsLogout, 0, {}, false, "log out"); }
+
+    IssuerPublicKey ApduChannel::GenerateKeys()
+    {
+        const char *what = "generate its keys";
+        for (;;)
+        {
+            const auto a = Command(kInsGenerateStep, 0, {}, true, what);
+            NeedSize(a, 4, what);
+            const std::uint16_t done = U16(a, 0);
+            const std::uint16_t total = U16(a, 2);
+            if (done > total || total == 0)
+                Malformed(what);
+            if (done == total)
+                return PublicKey();
+        }
+    }
+
+    // ── the issuer card ──────────────────────────────────────────────────────────
+
+    ApduIssuerCard::ApduIssuerCard(std::unique_ptr<ApduTransport> transport) : card_(std::move(transport)) {}
+
+    IssuerPublicKey ApduIssuerCard::PublicKey() { return card_.PublicKey(); }
+
     std::vector<OpeningKey> ApduIssuerCard::KeyList()
     {
-        const auto len = Command(kInsKeyList, 0, {}, true, "give its key list");
-        const auto bytes = ReadOutput(len, "give its key list");
+        const auto len = card_.Command(kInsKeyList, 0, {}, true, "give its key list");
+        const auto bytes = card_.ReadOutput(len, "give its key list");
         if (bytes.empty())
             return {};
         auto keys = KeyListFromBytes(bytes);
@@ -191,20 +243,20 @@ namespace tapir::security
 
     std::uint32_t ApduIssuerCard::Remaining()
     {
-        const Status s = GetStatus();
+        const ApduChannel::Status s = card_.GetStatus();
         return s.next <= s.supply ? s.supply - s.next : 0;
     }
 
-    std::uint32_t ApduIssuerCard::HeldBack() { return GetStatus().held_back; }
+    std::uint32_t ApduIssuerCard::HeldBack() { return card_.GetStatus().held_back; }
 
     std::vector<IssuerCard::LedgerEntry> ApduIssuerCard::Ledger()
     {
-        const Status s = GetStatus();
+        const ApduChannel::Status s = card_.GetStatus();
         std::vector<LedgerEntry> out;
         out.reserve(s.tapes);
         for (std::uint16_t i = 0; i < s.tapes; ++i)
         {
-            const auto a = Command(kInsLedgerEntry, i, {}, true, "give its ledger");
+            const auto a = card_.Command(kInsLedgerEntry, i, {}, true, "give its ledger");
             NeedSize(a, 58, "give its ledger");
             LedgerEntry e;
             std::copy_n(a.begin(), kTapeUuidSize, e.uuid.begin());
@@ -219,7 +271,7 @@ namespace tapir::security
 
     SecureBytes<kKeySize> ApduIssuerCard::NameKey(const TapeUuid &uuid)
     {
-        auto a = Command(kInsNameKey, 0, uuid, true, "give a name key");
+        auto a = card_.Command(kInsNameKey, 0, uuid, true, "give a name key");
         NeedSize(a, kKeySize, "give a name key");
         SecureBytes<kKeySize> key(std::span<const std::byte, kKeySize>(a.data(), kKeySize));
         std::fill(a.begin(), a.end(), std::byte{0});
@@ -229,7 +281,7 @@ namespace tapir::security
     IssuerCard::NewTapeResult ApduIssuerCard::NewTape(const Hash &tape_keys_hash)
     {
         const char *what = "start a tape";
-        const auto out = ReadOutput(Command(kInsNewTape, 0, tape_keys_hash, true, what), what);
+        const auto out = card_.ReadOutput(card_.Command(kInsNewTape, 0, tape_keys_hash, true, what), what);
         if (out.size() <= kTapeUuidSize + 4)
             Malformed(what);
         NewTapeResult r;
@@ -246,7 +298,7 @@ namespace tapir::security
         std::vector<std::byte> data(uuid.begin(), uuid.end());
         data.insert(data.end(), prev.begin(), prev.end());
         data.insert(data.end(), fields_hash.begin(), fields_hash.end());
-        auto out = ReadOutput(Command(kInsBeginSession, 0, data, true, what), what);
+        auto out = card_.ReadOutput(card_.Command(kInsBeginSession, 0, data, true, what), what);
         constexpr std::size_t head = 8 + 4 + kKeySize;
         if (out.size() <= head)
             Malformed(what);
@@ -265,7 +317,7 @@ namespace tapir::security
         std::vector<std::byte> data(uuid.begin(), uuid.end());
         PutU64(data, generation);
         data.insert(data.end(), body_hash.begin(), body_hash.end());
-        const auto out = ReadOutput(Command(kInsEndSession, 0, data, true, what), what);
+        const auto out = card_.ReadOutput(card_.Command(kInsEndSession, 0, data, true, what), what);
         if (out.size() <= 4)
             Malformed(what);
         return CardSignature{U32(out, 0), std::vector<std::byte>(out.begin() + 4, out.end())};
@@ -276,51 +328,70 @@ namespace tapir::security
         const char *what = "close a tape";
         std::vector<std::byte> data(uuid.begin(), uuid.end());
         data.insert(data.end(), final_hash.begin(), final_hash.end());
-        const auto out = ReadOutput(Command(kInsFinish, 0, data, true, what), what);
+        const auto out = card_.ReadOutput(card_.Command(kInsFinish, 0, data, true, what), what);
         if (out.size() <= 4)
             Malformed(what);
         return CardSignature{U32(out, 0), std::vector<std::byte>(out.begin() + 4, out.end())};
     }
 
-    void ApduIssuerCard::Login(std::string_view admin_pin)
+    std::vector<std::byte> ApduIssuerCard::Certificate()
     {
-        if (admin_pin.size() > 255)
-            throw CardError(CardStatus::WrongPin, "card: wrong PIN");
-        const auto *p = reinterpret_cast<const std::byte *>(admin_pin.data());
-        Command(kInsLogin, 0, std::span<const std::byte>(p, admin_pin.size()), false, "log in");
+        const char *what = "give its certificate";
+        return card_.ReadOutput(card_.Command(kInsCertificate, 0, {}, true, what), what);
     }
 
-    void ApduIssuerCard::Logout() { Command(kInsLogout, 0, {}, false, "log out"); }
+    void ApduIssuerCard::Login(std::string_view admin_pin) { card_.Login(admin_pin); }
 
-    IssuerPublicKey ApduIssuerCard::GenerateKeys()
-    {
-        const char *what = "generate its keys";
-        for (;;)
-        {
-            const auto a = Command(kInsGenerateStep, 0, {}, true, what);
-            NeedSize(a, 4, what);
-            const std::uint16_t done = U16(a, 0);
-            const std::uint16_t total = U16(a, 2);
-            if (done > total || total == 0)
-                Malformed(what);
-            if (done == total)
-                return PublicKey();
-        }
-    }
+    void ApduIssuerCard::Logout() { card_.Logout(); }
+
+    IssuerPublicKey ApduIssuerCard::GenerateKeys() { return card_.GenerateKeys(); }
 
     void ApduIssuerCard::LoadKeyList(std::span<const OpeningKey> key_list)
     {
-        const char *what = "load the key list";
-        const std::vector<std::byte> bytes = KeyListBytes(key_list);
-        if (bytes.size() > 0xffff)
-            throw CardError(CardStatus::InvalidArgument, "issuer card: the key list is too long");
-        // Offset 0 starts the list again, so a load that broke off can simply be repeated.
-        for (std::size_t off = 0; off < bytes.size(); off += kPiece)
-        {
-            const std::size_t n = std::min(kPiece, bytes.size() - off);
-            Command(kInsLoadKeyList, static_cast<std::uint16_t>(off), std::span(bytes).subspan(off, n), false, what);
-        }
-        Command(kInsLoadKeyListEnd, 0, {}, false, what);
+        card_.Load(kInsLoadKeyList, kInsLoadKeyListEnd, KeyListBytes(key_list), "load the key list");
+    }
+
+    void ApduIssuerCard::LoadCertificate(std::span<const std::byte> certificate)
+    {
+        if (certificate.empty())
+            throw CardError(CardStatus::InvalidArgument, "issuer card: an empty certificate");
+        card_.Load(kInsLoadCertificate, kInsLoadCertificateEnd, certificate, "load its certificate");
+    }
+
+    // ── the master card ──────────────────────────────────────────────────────────
+
+    ApduMasterCard::ApduMasterCard(std::unique_ptr<ApduTransport> transport) : card_(std::move(transport)) {}
+
+    IssuerPublicKey ApduMasterCard::PublicKey() { return card_.PublicKey(); }
+
+    std::uint32_t ApduMasterCard::Remaining()
+    {
+        const ApduChannel::Status s = card_.GetStatus();
+        return s.next <= s.supply ? s.supply - s.next : 0;
+    }
+
+    void ApduMasterCard::Login(std::string_view admin_pin) { card_.Login(admin_pin); }
+
+    void ApduMasterCard::Logout() { card_.Logout(); }
+
+    IssuerPublicKey ApduMasterCard::GenerateKeys() { return card_.GenerateKeys(); }
+
+    IssuerCertificate ApduMasterCard::Certify(const IssuerPublicKey &writer, const Hash &key_list_hash)
+    {
+        const char *what = "certify an issuer card";
+        // The data is IssuerCertMessage without its label, which the card puts in front itself.
+        const std::vector<std::byte> message = IssuerCertMessage(writer, key_list_hash);
+        constexpr std::size_t label = sizeof("tapir/v2/issuer-cert"); // with its zero byte
+        if (message.size() <= label || message.size() - label > 255)
+            throw CardError(CardStatus::InvalidArgument, "master card: that key is too long to certify");
+        const auto out = card_.ReadOutput(
+            card_.Command(kInsCertify, 0, std::span(message).subspan(label), true, what), what);
+        if (out.size() <= 4)
+            Malformed(what);
+        IssuerCertificate cert;
+        cert.master = PublicKey();
+        cert.signature = CardSignature{U32(out, 0), std::vector<std::byte>(out.begin() + 4, out.end())};
+        return cert;
     }
 
 } // namespace tapir::security

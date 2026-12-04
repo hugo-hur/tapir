@@ -35,6 +35,64 @@ namespace tapir::security
         return false; // a scheme this build does not know
     }
 
+    // ── issuer certificates ──────────────────────────────────────────────────────
+
+    std::vector<std::byte> IssuerCertMessage(const IssuerPublicKey &writer, const Hash &key_list_hash)
+    {
+        ByteWriter w;
+        w.Label("tapir/v2/issuer-cert").U8(static_cast<std::uint8_t>(writer.scheme));
+        w.U32(static_cast<std::uint32_t>(writer.key.size())).Bytes(writer.key).Bytes(key_list_hash);
+        return w.Take();
+    }
+
+    bool VerifyIssuerCertificate(const IssuerCertificate &cert, const IssuerPublicKey &writer,
+                                 const Hash &key_list_hash)
+    {
+        return VerifyCardSignature(cert.master, IssuerCertMessage(writer, key_list_hash), cert.signature);
+    }
+
+    std::vector<std::byte> IssuerCertificateBytes(const IssuerCertificate &cert)
+    {
+        ByteWriter w;
+        w.U8(static_cast<std::uint8_t>(cert.master.scheme));
+        w.U32(static_cast<std::uint32_t>(cert.master.key.size())).Bytes(cert.master.key);
+        w.U32(cert.signature.number);
+        w.U32(static_cast<std::uint32_t>(cert.signature.bytes.size())).Bytes(cert.signature.bytes);
+        return w.Take();
+    }
+
+    std::optional<IssuerCertificate> IssuerCertificateFromBytes(std::span<const std::byte> bytes)
+    {
+        std::size_t o = 0;
+        auto u32 = [&](std::uint32_t &v)
+        {
+            if (bytes.size() - o < 4)
+                return false;
+            v = 0;
+            for (int i = 0; i < 4; ++i)
+                v = (v << 8) | std::to_integer<std::uint32_t>(bytes[o++]);
+            return true;
+        };
+        auto part = [&](std::vector<std::byte> &out)
+        {
+            std::uint32_t n = 0;
+            if (!u32(n) || n == 0 || n > bytes.size() - o)
+                return false;
+            out.assign(bytes.begin() + static_cast<std::ptrdiff_t>(o),
+                       bytes.begin() + static_cast<std::ptrdiff_t>(o + n));
+            o += n;
+            return true;
+        };
+        IssuerCertificate cert;
+        if (bytes.empty())
+            return std::nullopt;
+        cert.master.scheme = static_cast<CardSignatureScheme>(std::to_integer<std::uint8_t>(bytes[o++]));
+        if (!part(cert.master.key) || !u32(cert.signature.number) || !part(cert.signature.bytes) ||
+            o != bytes.size())
+            return std::nullopt;
+        return cert;
+    }
+
     Hash HybridPublicHash(const HybridPublicKey &key)
     {
         ByteWriter w(kMlKemPublicSize + kP384PublicSize);

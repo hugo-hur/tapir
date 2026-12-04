@@ -33,6 +33,41 @@ namespace tapir::security
         virtual std::vector<std::byte> Transmit(std::span<const std::byte> command) = 0;
     };
 
+    // Encodes the applet's commands, reads long answers in pieces and turns its
+    // refusals into CardError. Shared by the two roles of the applet.
+    class ApduChannel
+    {
+    public:
+        explicit ApduChannel(std::unique_ptr<ApduTransport> transport);
+
+        // Sends a command; returns the answer's data. A status other than 9000
+        // becomes a CardError, or std::runtime_error for one the card should never give.
+        std::vector<std::byte> Command(std::uint8_t ins, std::uint16_t p1p2, std::span<const std::byte> data,
+                                       bool want_answer, const char *what);
+        // After a command that answers with the length of its output: that output.
+        std::vector<std::byte> ReadOutput(std::span<const std::byte> length_answer, const char *what);
+        // Sends `bytes` in pieces with the load command, then the end command.
+        void Load(std::uint8_t ins, std::uint8_t end_ins, std::span<const std::byte> bytes, const char *what);
+
+        struct Status
+        {
+            std::uint16_t supply = 0;
+            std::uint16_t next = 0;
+            std::uint16_t held_back = 0;
+            std::uint16_t tapes = 0;
+            bool certified = false;
+        };
+        Status GetStatus();
+        IssuerPublicKey PublicKey();
+        void Login(std::string_view pin);
+        void Logout();
+        // Makes the key in steps, one command per pair of leaves, then returns it.
+        IssuerPublicKey GenerateKeys();
+
+    private:
+        std::unique_ptr<ApduTransport> transport_;
+    };
+
     class ApduIssuerCard : public IssuerCard
     {
     public:
@@ -48,31 +83,33 @@ namespace tapir::security
         SessionGrant BeginSession(const TapeUuid &uuid, const Hash &prev, const Hash &fields_hash) override;
         CardSignature EndSession(const TapeUuid &uuid, std::uint64_t generation, const Hash &body_hash) override;
         CardSignature Finish(const TapeUuid &uuid, const Hash &final_hash) override;
+        std::vector<std::byte> Certificate() override;
 
         void Login(std::string_view admin_pin) override;
         void Logout() override;
-        // Makes the key in steps, one command per pair of leaves, then returns it.
         IssuerPublicKey GenerateKeys() override;
         void LoadKeyList(std::span<const OpeningKey> key_list) override;
+        void LoadCertificate(std::span<const std::byte> certificate) override;
 
     private:
-        struct Status
-        {
-            std::uint16_t supply = 0;
-            std::uint16_t next = 0;
-            std::uint16_t held_back = 0;
-            std::uint16_t tapes = 0;
-        };
+        ApduChannel card_;
+    };
 
-        // Sends a command; returns the answer's data. A status other than 9000
-        // becomes a CardError, or std::runtime_error for one the card should never give.
-        std::vector<std::byte> Command(std::uint8_t ins, std::uint16_t p1p2, std::span<const std::byte> data,
-                                       bool want_answer, const char *what);
-        // After a command that answers with the length of its output: that output.
-        std::vector<std::byte> ReadOutput(std::span<const std::byte> length_answer, const char *what);
-        Status GetStatus();
+    // The same applet installed in the master role.
+    class ApduMasterCard : public MasterCard
+    {
+    public:
+        explicit ApduMasterCard(std::unique_ptr<ApduTransport> transport);
 
-        std::unique_ptr<ApduTransport> transport_;
+        IssuerPublicKey PublicKey() override;
+        std::uint32_t Remaining() override;
+        void Login(std::string_view admin_pin) override;
+        void Logout() override;
+        IssuerPublicKey GenerateKeys() override;
+        IssuerCertificate Certify(const IssuerPublicKey &writer, const Hash &key_list_hash) override;
+
+    private:
+        ApduChannel card_;
     };
 
 } // namespace tapir::security

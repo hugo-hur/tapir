@@ -306,6 +306,10 @@ namespace tapir::security
                 {"tape_pub", {{"mlkem1024", ToBase64(g.keys.tape_pub.mlkem)}, {"p384", ToBase64(g.keys.tape_pub.p384)}}},
                 {"wraps", std::move(wraps)},
                 {"signature", SignatureJson(g.signature)},
+                {"issuer_cert",
+                 {{"master", {{"scheme", static_cast<unsigned>(g.certificate.master.scheme)},
+                              {"key", ToBase64(g.certificate.master.key)}}},
+                  {"signature", SignatureJson(g.certificate.signature)}}},
             };
         }
 
@@ -349,6 +353,11 @@ namespace tapir::security
                 }
 
             g.signature = SignatureFromJson(f.Object("signature"));
+            const Fields cert = f.Object("issuer_cert");
+            const Fields master = cert.Object("master");
+            g.certificate.master.scheme = static_cast<CardSignatureScheme>(master.Uint<std::uint8_t>("scheme"));
+            g.certificate.master.key = master.Base64Var("key", kMaxIssuerKey);
+            g.certificate.signature = SignatureFromJson(cert.Object("signature"));
             return g;
         }
 

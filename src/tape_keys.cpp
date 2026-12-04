@@ -138,6 +138,16 @@ namespace tapir::security
             throw CardError(CardStatus::NoKeyList, "StartTape: the issuer card has no client key list");
 
         genesis.key_list_hash = KeyListHash(key_list);
+
+        // The certificate first: a card no master vouches for must not spend a signature.
+        const std::vector<std::byte> cert_bytes = issuer.Certificate();
+        if (cert_bytes.empty())
+            throw CardError(CardStatus::NotCertified, "StartTape: no master card has certified this issuer card");
+        const std::optional<IssuerCertificate> cert = IssuerCertificateFromBytes(cert_bytes);
+        if (!cert || !VerifyIssuerCertificate(*cert, genesis.issuer, genesis.key_list_hash))
+            throw CryptoError("StartTape: the issuer card's certificate is not for this card and its key list");
+        genesis.certificate = *cert;
+
         genesis.keys = CreateTapeKeys(key_list);
 
         IssuerCard::NewTapeResult started = issuer.NewTape(TapeKeysHash(genesis.keys));
@@ -154,7 +164,8 @@ namespace tapir::security
     bool VerifyGenesis(const TapeGenesis &genesis)
     {
         const auto message = GenesisMessage(genesis.uuid, genesis.key_list_hash, TapeKeysHash(genesis.keys));
-        return VerifyCardSignature(genesis.issuer, message, genesis.signature);
+        return VerifyCardSignature(genesis.issuer, message, genesis.signature) &&
+               VerifyIssuerCertificate(genesis.certificate, genesis.issuer, genesis.key_list_hash);
     }
 
     Hash GenesisHash(const TapeGenesis &genesis)

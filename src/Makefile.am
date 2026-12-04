@@ -9,7 +9,7 @@ libtapir_a_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(JSON_CFLAGS) $(CRYPTO_CFLAGS)
 # The encryption code (primitives, card interfaces, tape keys) needs OpenSSL >= 3.5;
 # see configure --enable-encryption.
 if TAPIR_ENCRYPTION
-libtapir_a_SOURCES += crypto.cpp crypto.hpp lms.cpp lms.hpp card.cpp card.hpp card_apdu.cpp card_apdu.hpp \
+libtapir_a_SOURCES += crypto.cpp crypto.hpp lms.cpp lms.hpp card.cpp card.hpp card_apdu.cpp card_apdu.hpp trust.cpp trust.hpp \
                       tape_keys.cpp tape_keys.hpp \
                       tape_format.cpp tape_format.hpp tape_manifest.cpp tape_manifest.hpp \
                       tape_stream.cpp tape_stream.hpp session_entries.cpp session_entries.hpp \

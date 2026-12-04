@@ -18,6 +18,7 @@
 
 #include <cerrno>
 #include <csignal>
+#include <fcntl.h>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -62,7 +63,9 @@ namespace tapir::security::testing
                 throw std::runtime_error("card simulator: TAPIR_JAVA and TAPIR_SIM_CLASSPATH are not set");
             int to_child[2];
             int from_child[2];
-            if (::pipe(to_child) != 0 || ::pipe(from_child) != 0)
+            // Close-on-exec: another card's simulator must not inherit these ends,
+            // or this one would never see its input close.
+            if (::pipe2(to_child, O_CLOEXEC) != 0 || ::pipe2(from_child, O_CLOEXEC) != 0)
                 throw std::runtime_error("card simulator: pipe failed");
             pid_ = ::fork();
             if (pid_ < 0)
@@ -103,8 +106,9 @@ namespace tapir::security::testing
         SimTransport(const SimTransport &) = delete;
         SimTransport &operator=(const SimTransport &) = delete;
 
-        // Installs the applet. Throws std::invalid_argument if it refuses the parameters.
-        void Install(std::string_view pin, std::uint32_t supply)
+        // Installs the applet (role 0 issuer, 1 master). Throws std::invalid_argument
+        // if it refuses the parameters.
+        void Install(std::string_view pin, std::uint32_t supply, std::uint8_t role = 0)
         {
             const std::uint8_t height = supply <= 32 ? 5 : 10;
             std::vector<std::byte> data{std::byte{height}, std::byte{4}, static_cast<std::byte>(supply >> 8),
@@ -112,6 +116,8 @@ namespace tapir::security::testing
                                         static_cast<std::byte>(pin.size())};
             for (const char c : pin)
                 data.push_back(static_cast<std::byte>(c));
+            if (role != 0)
+                data.push_back(std::byte{role});
             const std::string answer = Line("install " + Hex(data));
             if (answer != "ok")
                 throw std::invalid_argument("card simulator: install refused (" + answer + ")");
@@ -190,6 +196,51 @@ namespace tapir::security::testing
             return t;
         }
     };
+
+    // The same applet in the master role: it only certifies issuer cards.
+    class SimMasterCard final : public ApduMasterCard
+    {
+    public:
+        SimMasterCard(std::string_view admin_pin, std::uint32_t supply)
+            : ApduMasterCard(Installed(admin_pin, supply))
+        {
+        }
+
+    private:
+        static std::unique_ptr<ApduTransport> Installed(std::string_view admin_pin, std::uint32_t supply)
+        {
+            std::signal(SIGPIPE, SIG_IGN);
+            auto t = std::make_unique<SimTransport>();
+            t->Install(admin_pin, supply, 1);
+            return t;
+        }
+    };
+
+    inline constexpr std::string_view kTestMasterPin = "master-2718";
+
+    // The provider's master card for a test program: made once, keys generated.
+    inline MasterCard &TestMaster()
+    {
+        static SimMasterCard master = []
+        {
+            SimMasterCard m(kTestMasterPin, 32);
+            m.Login(kTestMasterPin);
+            m.GenerateKeys();
+            return m;
+        }();
+        return master;
+    }
+
+    // Has `master` certify an issuer card for the key list it holds, and stores
+    // the certificate on the card (which needs the card's PIN).
+    inline IssuerCertificate CertifyIssuer(IssuerCard &issuer, std::string_view admin_pin,
+                                           MasterCard &master = TestMaster())
+    {
+        const IssuerCertificate cert = master.Certify(issuer.PublicKey(), KeyListHash(issuer.KeyList()));
+        issuer.Login(admin_pin);
+        issuer.LoadCertificate(IssuerCertificateBytes(cert));
+        return cert;
+    }
 
 } // namespace tapir::security::testing
 

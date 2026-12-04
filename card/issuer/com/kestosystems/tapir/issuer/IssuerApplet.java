@@ -12,16 +12,22 @@
  * STATUS: runs in the jCardSim simulator for tapir's tests (card/sim). Never
  * converted to a CAP file, never run on a card.
  *
+ * The same code is also the provider's MASTER card: installed in that role it
+ * only certifies issuer cards (CERTIFY) and refuses every tape command, and an
+ * issuer card refuses CERTIFY.
+ *
  * Install parameters (the applet data of the install command):
  *   height (1 byte, 5 or 10), Winternitz width (1 byte, 4 or 8),
  *   supply (2 bytes, 1 to 2^height: the signatures the card will make),
- *   PIN length (1 byte, 1 to 32), administration PIN.
+ *   PIN length (1 byte, 1 to 32), administration PIN,
+ *   and optionally the role (1 byte: 0 issuer, the default; 1 master).
  *
  * Commands, class 0x80. Status words for the card's refusals are listed at
  * SW_ below; ISO ones are used for malformed commands.
  *   10 PUBLIC KEY                    -> the 56-byte LMS public key
  *   12 STATUS                        -> u16 supply, u16 next number, u16 held back,
- *                                       u16 tapes, u8 keys ready, u8 key list loaded
+ *                                       u16 tapes, u8 keys ready, u8 key list loaded,
+ *                                       u8 role, u8 certificate loaded
  *   14 KEY LIST                      -> u16 length; then READ gives the list
  *   16 LEDGER ENTRY   P1P2 = index   -> uuid, u64 sessions, u8 finished,
  *                                       u8 session open, newest (32)
@@ -39,6 +45,12 @@
  *   34 GENERATE STEP                 -> u16 pairs done, u16 pairs in all (after LOGIN)
  *   36 LOAD KEY LIST  P1P2 = offset, a piece of the list (after LOGIN)
  *   38 LOAD KEY LIST END             (after LOGIN)
+ *   40 CERTIFY        u8 scheme, u32 key length, writer key, key-list hash
+ *                                    -> u16 length; READ: u32 number, signature
+ *                                       (master only, after LOGIN)
+ *   42 CERTIFICATE                   -> u16 length; then READ gives it (issuer only)
+ *   44 LOAD CERTIFICATE P1P2 = offset, a piece (issuer only, after LOGIN)
+ *   46 LOAD CERTIFICATE END          (issuer only, after LOGIN; once)
  *   B0 READ           P1P2 = offset, Le = length
  *
  * The key list is kept as the bytes that KeyListHash in src/card.cpp hashes
@@ -79,7 +91,14 @@ public final class IssuerApplet extends Applet {
     static final byte INS_GENERATE_STEP = (byte) 0x34;
     static final byte INS_LOAD_KEY_LIST = (byte) 0x36;
     static final byte INS_LOAD_KEY_LIST_END = (byte) 0x38;
+    static final byte INS_CERTIFY = (byte) 0x40;
+    static final byte INS_CERTIFICATE = (byte) 0x42;
+    static final byte INS_LOAD_CERTIFICATE = (byte) 0x44;
+    static final byte INS_LOAD_CERTIFICATE_END = (byte) 0x46;
     static final byte INS_READ = (byte) 0xB0;
+
+    static final byte ROLE_ISSUER = 0;
+    static final byte ROLE_MASTER = 1;
 
     // The card's refusals (CardStatus in src/card.hpp). Wrong PIN: 0x63C0 + tries left.
     static final short SW_NOT_INITIALISED = (short) 0x69A0;
@@ -98,6 +117,7 @@ public final class IssuerApplet extends Applet {
     private static final byte PIN_TRIES = 3;
     private static final byte PIN_MAX = 32;
     private static final short KEY_LIST_MAX = 16384;
+    private static final short CERT_MAX = 4096;
     private static final short UUID_LEN = 16;
     private static final short HASH_LEN = 32;
     // In front of the signature in the output buffer of BEGIN SESSION, the largest.
@@ -117,6 +137,8 @@ public final class IssuerApplet extends Applet {
         'f', 'i', 'n', 'a', 'l', 0};
     private static final byte[] L_KEY_LIST = {'t', 'a', 'p', 'i', 'r', '/', 'v', '2', '/',
         'k', 'e', 'y', '-', 'l', 'i', 's', 't', 0};
+    private static final byte[] L_ISSUER_CERT = {'t', 'a', 'p', 'i', 'r', '/', 'v', '2', '/',
+        'i', 's', 's', 'u', 'e', 'r', '-', 'c', 'e', 'r', 't', 0};
     // DeriveKey in src/crypto.cpp puts the label in front of the context without a zero byte.
     private static final byte[] L_NAME = {'t', 'a', 'p', 'i', 'r', '/', 'v', '2', '/',
         'n', 'a', 'm', 'e'};
@@ -135,10 +157,15 @@ public final class IssuerApplet extends Applet {
     private final byte[] cardSecret = new byte[HASH_LEN];
     private final byte[] tree;
     private final byte[] pub = new byte[Lms.PUBLIC_KEY_LEN];
-    private final byte[] keyList = new byte[KEY_LIST_MAX];
+    private final byte role;
+    private final byte[] keyList;
     private short keyListLen;
     private boolean keyListLoaded;
     private final byte[] keyListHash = new byte[HASH_LEN];
+    // This card's certificate from a master card, kept as loaded (issuer role).
+    private final byte[] cert;
+    private short certLen;
+    private boolean certLoaded;
     // The ledger: one entry per tape, in the order the tapes were started.
     private final short maxTapes;
     private short tapeCount;
@@ -153,10 +180,10 @@ public final class IssuerApplet extends Applet {
     private final byte[] out;           // what READ gives out after a signing command
     private final byte[] msg;           // a message to sign or hash
     private final byte[] pad;           // HMAC key pad, and one hash
-    private final short[] outState;     // [0] length of the output, [1] 0 = out, 1 = key list
+    private final short[] outState;     // [0] length of the output, [1] 0 = out, 1 = key list, 2 = certificate
 
     private IssuerApplet(byte height, byte width, short supply, byte[] pinBytes, short pinOff,
-            byte pinLen) {
+            byte pinLen, byte role) {
         lms = new Lms(height, width, transientOrNot(Lms.WORK_LEN));
         if (supply < 1 || supply > lms.capacity()) {
             ISOException.throwIt(ISO7816.SW_WRONG_DATA);
@@ -164,15 +191,21 @@ public final class IssuerApplet extends Applet {
         if (pinLen < 1 || pinLen > PIN_MAX) {
             ISOException.throwIt(ISO7816.SW_WRONG_DATA);
         }
+        if (role != ROLE_ISSUER && role != ROLE_MASTER) {
+            ISOException.throwIt(ISO7816.SW_WRONG_DATA);
+        }
         this.supply = supply;
+        this.role = role;
         pin = new OwnerPIN(PIN_TRIES, PIN_MAX);
         pin.update(pinBytes, pinOff, pinLen);
         sha = MessageDigest.getInstance(MessageDigest.ALG_SHA_256, false);
         rng = RandomData.getInstance(RandomData.ALG_KEYGENERATION);
         tree = new byte[lms.treeLength()];
         // Every tape takes at least two signatures, its start and its closing,
-        // so the ledger can never hold more tapes than this.
-        maxTapes = (short) (lms.capacity() / 2);
+        // so the ledger can never hold more tapes than this. A master card has none.
+        maxTapes = role == ROLE_ISSUER ? (short) (lms.capacity() / 2) : 0;
+        keyList = new byte[role == ROLE_ISSUER ? KEY_LIST_MAX : 0];
+        cert = new byte[role == ROLE_ISSUER ? CERT_MAX : 0];
         tUuid = new byte[(short) (maxTapes * UUID_LEN)];
         tNewest = new byte[(short) (maxTapes * HASH_LEN)];
         tBefore = new byte[(short) (maxTapes * HASH_LEN)];
@@ -180,7 +213,7 @@ public final class IssuerApplet extends Applet {
         tOpen = new short[maxTapes];
         tFinished = new byte[maxTapes];
         out = transientOrNot((short) (OUT_HEAD + lms.signatureLength()));
-        msg = transientOrNot((short) 128);
+        msg = transientOrNot((short) 160);
         pad = transientOrNot((short) 64);
         outState = JCSystem.makeTransientShortArray((short) 2, JCSystem.CLEAR_ON_DESELECT);
     }
@@ -205,11 +238,13 @@ public final class IssuerApplet extends Applet {
         o = (short) ((short) (o + 1) + (short) (bArray[o] & 0xFF));     // skip the control information
         short dataLen = (short) (bArray[o] & 0xFF);
         o++;
-        if (dataLen < 5 || dataLen != (short) (5 + (short) (bArray[(short) (o + 4)] & 0xFF))) {
+        short base = dataLen < 5 ? -1 : (short) (5 + (short) (bArray[(short) (o + 4)] & 0xFF));
+        if (base < 0 || (dataLen != base && dataLen != (short) (base + 1))) {
             ISOException.throwIt(ISO7816.SW_WRONG_DATA);
         }
+        byte role = dataLen == base ? ROLE_ISSUER : bArray[(short) (o + base)];
         new IssuerApplet(bArray[o], bArray[(short) (o + 1)], Util.getShort(bArray, (short) (o + 2)),
-                bArray, (short) (o + 5), bArray[(short) (o + 4)]).register(bArray, aidOff, aidLen);
+                bArray, (short) (o + 5), bArray[(short) (o + 4)], role).register(bArray, aidOff, aidLen);
     }
 
     public void deselect() {
@@ -228,7 +263,9 @@ public final class IssuerApplet extends Applet {
         short p = Util.getShort(buf, ISO7816.OFFSET_P1);
         short d = ISO7816.OFFSET_CDATA;
         short n = 0;
-        switch (buf[ISO7816.OFFSET_INS]) {
+        byte ins = buf[ISO7816.OFFSET_INS];
+        checkRole(ins);
+        switch (ins) {
             case INS_PUBLIC_KEY:
                 requireKeys();
                 n = Util.arrayCopyNonAtomic(pub, (short) 0, buf, (short) 0, Lms.PUBLIC_KEY_LEN);
@@ -285,6 +322,24 @@ public final class IssuerApplet extends Applet {
             case INS_LOAD_KEY_LIST_END:
                 loadKeyListEnd();
                 break;
+            case INS_CERTIFY:
+                n = certify(buf, d, len);
+                break;
+            case INS_CERTIFICATE:
+                outState[0] = certLoaded ? certLen : 0;
+                outState[1] = 2;
+                n = Util.setShort(buf, (short) 0, outState[0]);
+                break;
+            case INS_LOAD_CERTIFICATE:
+                loadCertificate(buf, d, len, p);
+                break;
+            case INS_LOAD_CERTIFICATE_END:
+                requirePin();
+                if (certLoaded || certLen == 0) {
+                    ISOException.throwIt(certLoaded ? SW_ALREADY_INITIALISED : SW_INVALID_ARGUMENT);
+                }
+                certLoaded = true;
+                break;
             case INS_READ:
                 n = read(apdu, buf, p);
                 break;
@@ -293,6 +348,15 @@ public final class IssuerApplet extends Applet {
         }
         if (n > 0) {
             apdu.setOutgoingAndSend((short) 0, n);
+        }
+    }
+
+    /** A master card only certifies; an issuer card never does. */
+    private void checkRole(byte ins) {
+        boolean common = ins == INS_PUBLIC_KEY || ins == INS_STATUS || ins == INS_LOGIN
+                || ins == INS_LOGOUT || ins == INS_GENERATE_STEP || ins == INS_READ;
+        if (!common && ((role == ROLE_MASTER) != (ins == INS_CERTIFY))) {
+            ISOException.throwIt(ISO7816.SW_INS_NOT_SUPPORTED);
         }
     }
 
@@ -311,7 +375,9 @@ public final class IssuerApplet extends Applet {
         Util.setShort(buf, (short) 6, tapeCount);
         buf[8] = keysReady ? (byte) 1 : (byte) 0;
         buf[9] = keyListLoaded ? (byte) 1 : (byte) 0;
-        return 10;
+        buf[10] = role;
+        buf[11] = certLoaded ? (byte) 1 : (byte) 0;
+        return 12;
     }
 
     private short ledgerEntry(byte[] buf, short i) {
@@ -347,7 +413,8 @@ public final class IssuerApplet extends Applet {
         if (n > CHUNK) {
             n = CHUNK;
         }
-        Util.arrayCopyNonAtomic(outState[1] == 1 ? keyList : out, off, buf, (short) 0, n);
+        byte[] src = outState[1] == 1 ? keyList : (outState[1] == 2 ? cert : out);
+        Util.arrayCopyNonAtomic(src, off, buf, (short) 0, n);
         return n;
     }
 
@@ -712,6 +779,51 @@ public final class IssuerApplet extends Applet {
         Util.arrayCopy(pad, (short) 0, keyListHash, (short) 0, HASH_LEN);
         keyListLoaded = true;
         JCSystem.commitTransaction();
+    }
+
+    // ---- certificates -------------------------------------------------------------
+
+    /**
+     * Master card: signs "tapir/v2/issuer-cert" || 0 || the data, which is
+     * u8 scheme, u32 key length, the writer card's key and the key-list hash
+     * (IssuerCertMessage in src/card.cpp). The card checks the form, not who
+     * asks: the PIN is what guards it.
+     */
+    private short certify(byte[] buf, short d, short len) {
+        requirePin();
+        short max = (short) (msg.length - L_ISSUER_CERT.length);
+        if (len < (short) (5 + 1 + HASH_LEN) || len > max || buf[(short) (d + 1)] != 0
+                || buf[(short) (d + 2)] != 0
+                || Util.getShort(buf, (short) (d + 3)) != (short) (len - 5 - HASH_LEN)) {
+            ISOException.throwIt(SW_INVALID_ARGUMENT);
+        }
+        short m = put(L_ISSUER_CERT, msg, (short) 0);
+        m = Util.arrayCopyNonAtomic(buf, d, msg, m, len);
+        putNumber((short) 0);
+        short sigLen = sign(m, (short) 4);
+        JCSystem.beginTransaction();
+        next++;
+        JCSystem.commitTransaction();
+        return ready(buf, (short) (4 + sigLen));
+    }
+
+    /** Issuer card: a piece of its certificate at `offset`; offset 0 starts again. */
+    private void loadCertificate(byte[] buf, short d, short len, short offset) {
+        requirePin();
+        if (certLoaded) {
+            ISOException.throwIt(SW_ALREADY_INITIALISED);
+        }
+        if (offset == 0) {
+            certLen = 0;
+        }
+        if (offset != certLen) {
+            ISOException.throwIt(ISO7816.SW_WRONG_P1P2);
+        }
+        if ((short) (CERT_MAX - certLen) < len) {
+            ISOException.throwIt(SW_INVALID_ARGUMENT);
+        }
+        Util.arrayCopyNonAtomic(buf, d, cert, certLen, len);
+        certLen = (short) (certLen + len);
     }
 
     /** A u32 of the key list at o, if it fits a positive short; else refused. */

@@ -50,6 +50,7 @@
 using namespace tapir;
 using namespace tapir::security;
 using tapir::security::testing::SimIssuerCard;
+using tapir::security::testing::CertifyIssuer;
 
 static int g_pass = 0, g_fail = 0;
 
@@ -323,6 +324,7 @@ static void test_runs()
     issuer.Login(kAdminPin);
     issuer.GenerateKeys();
     issuer.LoadKeyList(key_list);
+    CertifyIssuer(issuer, kAdminPin);
     issuer.Logout();
 
     // Tape start: the manifest with no sessions is "tape file 0".
@@ -542,6 +544,7 @@ static void test_runs()
         other.Login(kAdminPin);
         other.GenerateKeys();
         other.LoadKeyList(key_list);
+        CertifyIssuer(other, kAdminPin);
         other.Logout();
         CHECK_REFUSED(EncryptedAppend(json3, other), "another issuer card");
         SimIssuerCard blank(kAdminPin, 4);
@@ -553,6 +556,7 @@ static void test_runs()
         small.Login(kAdminPin);
         small.GenerateKeys();
         small.LoadKeyList(key_list);
+        CertifyIssuer(small, kAdminPin);
         small.Logout();
         const std::string small_start = StartEncryptedTape(small); // one spent, one kept for the closing
         CHECK(small.Remaining() == 1 && small.HeldBack() == 1);
@@ -578,6 +582,7 @@ static void test_runs()
         std::vector<OpeningKey> list = key_list;
         list.push_back(OpeningKey{"MLKEM768-P256", std::vector<std::byte>(1184), std::vector<std::byte>(65)});
         mixed.LoadKeyList(list);
+        CertifyIssuer(mixed, kAdminPin);
         mixed.Logout();
         CHECK_REFUSED(StartEncryptedTape(mixed), "cannot wrap to");
         CHECK(mixed.Remaining() == 4 && mixed.Ledger().empty());
@@ -586,6 +591,7 @@ static void test_runs()
         last.Login(kAdminPin);
         last.GenerateKeys();
         last.LoadKeyList(key_list);
+        CertifyIssuer(last, kAdminPin);
         last.Logout();
         CHECK_REFUSED(StartEncryptedTape(last), "too few signatures left to start a tape");
         CHECK(last.Remaining() == 1 && last.Ledger().empty());
@@ -598,6 +604,7 @@ static void test_runs()
         card2.Login(kAdminPin);
         card2.GenerateKeys();
         card2.LoadKeyList(key_list);
+        CertifyIssuer(card2, kAdminPin);
         card2.Logout();
         const std::string t0 = StartEncryptedTape(card2);
         const std::string t1 = run_with_files(t0, card2, {"alpha.txt"}, "other.1", 1, 1796212800);
