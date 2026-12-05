@@ -614,6 +614,46 @@ static void test_hostile_names()
     CHECK(!fs::exists("pwned.txt") && !fs::exists("hostile/pwned.txt") && !fs::exists("hostile/a/pwned.txt"));
 }
 
+// The kernel's part: whatever a name holds, OpenBeneath does not leave the directory.
+static void test_open_beneath()
+{
+    std::puts("-- OpenBeneath: the kernel keeps every open inside the destination");
+    fs::create_directories("jail/inside");
+    fs::create_directories("outside");
+    fs::create_symlink("../outside", "jail/link");
+    fs::create_symlink(fs::absolute("outside"), "jail/abs");
+    Fd jail(::open("jail", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    CHECK(jail.valid());
+
+    const auto opens = [&](const std::string &name) {
+        Fd fd(OpenBeneath(jail.get(), name, O_RDONLY | O_DIRECTORY));
+        return fd.valid();
+    };
+    const auto refused = [&](const std::string &name, int want) {
+        errno = 0;
+        Fd fd(OpenBeneath(jail.get(), name, O_RDONLY | O_DIRECTORY));
+        return !fd.valid() && errno == want;
+    };
+    CHECK(opens("inside"));
+    CHECK(opens("inside/..")); // ".." that stays beneath is allowed
+    CHECK(refused("..", EXDEV));
+    CHECK(refused("../outside", EXDEV));
+    CHECK(refused("inside/../../outside", EXDEV));
+    CHECK(refused(fs::absolute("outside").string(), EXDEV));
+    CHECK(refused("link", ELOOP));
+    CHECK(refused("abs", ELOOP));
+    CHECK(refused(std::string("..\0x", 4), EINVAL)); // c_str() would make it ".."
+
+    // Creating a file: the same.
+    {
+        Fd f(OpenBeneath(jail.get(), "../escaped.txt", O_WRONLY | O_CREAT | O_EXCL, 0600));
+        Fd g(OpenBeneath(jail.get(), "link/escaped.txt", O_WRONLY | O_CREAT | O_EXCL, 0600));
+        Fd h(OpenBeneath(jail.get(), "inside/ok.txt", O_WRONLY | O_CREAT | O_EXCL, 0600));
+        CHECK(!f.valid() && !g.valid() && h.valid());
+    }
+    CHECK(!fs::exists("escaped.txt") && !fs::exists("outside/escaped.txt") && fs::exists("jail/inside/ok.txt"));
+}
+
 int main()
 {
     tapir::security::testing::RequireCardSim("test_encrypted_restore");
@@ -630,6 +670,7 @@ int main()
         test_restore();
         test_direct_trust();
         test_hostile_names();
+        test_open_beneath();
     }
     catch (const std::exception &e)
     {

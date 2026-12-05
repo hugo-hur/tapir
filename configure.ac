@@ -278,6 +278,26 @@ AC_LANG_POP([C++])
 CPPFLAGS="$ax_save_CPPFLAGS"
 LIBS="$ax_save_LIBS"
 
+dnl ── openat2(): glibc's wrapper (2.43 and later), else tapir's own shim ──────
+dnl The restore opens what it writes with openat2(RESOLVE_BENEATH). glibc 2.43
+dnl declares openat2() and struct open_how in <fcntl.h>; before that the call
+dnl goes through syscall(SYS_openat2) with <linux/openat2.h>. The two headers
+dnl both define struct open_how, so the code includes one or the other.
+AC_LANG_PUSH([C++])
+AC_MSG_CHECKING([for openat2 in the C library])
+AC_LINK_IFELSE(
+  [AC_LANG_PROGRAM(
+     [[#include <fcntl.h>]],
+     [[struct open_how how = {};
+       how.flags = O_RDONLY | O_DIRECTORY;
+       how.resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;
+       return openat2(AT_FDCWD, ".", &how, sizeof how);]])],
+  [AC_MSG_RESULT([yes])
+   AC_DEFINE([HAVE_OPENAT2], [1],
+     [Define if the C library provides openat2() and struct open_how in <fcntl.h> (glibc >= 2.43).])],
+  [AC_MSG_RESULT([no, using syscall(SYS_openat2)])])
+AC_LANG_POP([C++])
+
 # ── 4. libfuse 3 (required) ───────────────────────────────────────────────────
 PKG_CHECK_MODULES([FUSE], [fuse3 >= 3.0], [],
   [AC_MSG_ERROR([libfuse3 (>= 3.0) is required — install libfuse3-dev and fuse3])])

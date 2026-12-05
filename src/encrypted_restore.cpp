@@ -14,7 +14,12 @@
 #include <archive.h>
 #include <archive_entry.h>
 
-#include <fcntl.h>
+#include <config.h>
+#include <fcntl.h> // with HAVE_OPENAT2 (glibc >= 2.43): openat2() and struct open_how
+#ifndef HAVE_OPENAT2
+#include <linux/openat2.h> // struct open_how; glibc's <fcntl.h> would clash with it
+#include <sys/syscall.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -23,9 +28,11 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <cstdint>
 #include <map>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace tapir
@@ -73,8 +80,19 @@ namespace tapir
             }
         }
 
-        // Open (creating as needed) the directory `dirs` under `root`. Refuses a
-        // component that exists as a symbolic link or as anything but a directory.
+        // One path component that names an entry of its own directory: not empty,
+        // no '/', no NUL, not "." or "..". mkdirat and renameat2 cannot be told to
+        // stay beneath a directory as openat2 can, so they only ever get these.
+        bool IsPlainName(std::string_view name)
+        {
+            return !name.empty() && name != "." && name != ".." && name.find('/') == std::string_view::npos &&
+                   name.find('\0') == std::string_view::npos;
+        }
+
+        // Open (creating as needed) the directory `dirs` under `root`. The kernel
+        // keeps every step beneath the directory before it (OpenBeneath), so a
+        // name that would lead out of the destination or through a symbolic link
+        // is refused there, whatever the checks before it let through.
         Fd OpenDirectory(int root, std::span<const std::string> dirs, std::string &error)
         {
             Fd current(::fcntl(root, F_DUPFD_CLOEXEC, 0));
@@ -85,17 +103,28 @@ namespace tapir
             }
             for (const std::string &dir : dirs)
             {
-                if (::mkdirat(current.get(), dir.c_str(), 0755) != 0 && errno != EEXIST)
+                if (!IsPlainName(dir))
                 {
-                    error = Errno(("cannot make directory '" + dir + "'").c_str());
+                    error = "a directory in its path is not a plain name";
                     return Fd();
                 }
-                Fd next(::openat(current.get(), dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+                constexpr int kFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW;
+                Fd next(OpenBeneath(current.get(), dir, kFlags));
+                if (!next.valid() && errno == ENOENT)
+                {
+                    if (::mkdirat(current.get(), dir.c_str(), 0755) != 0 && errno != EEXIST)
+                    {
+                        error = Errno(("cannot make directory '" + dir + "'").c_str());
+                        return Fd();
+                    }
+                    next = Fd(OpenBeneath(current.get(), dir, kFlags));
+                }
                 if (!next.valid())
                 {
                     error = (errno == ELOOP || errno == ENOTDIR)
                                 ? "'" + dir + "' exists in the destination and is not a directory (or is a symbolic link)"
-                                : Errno(("cannot open directory '" + dir + "'").c_str());
+                            : errno == EXDEV ? "'" + dir + "' would lead out of the destination"
+                                             : Errno(("cannot open directory '" + dir + "'").c_str());
                     return Fd();
                 }
                 current = std::move(next);
@@ -277,6 +306,53 @@ namespace tapir
             }
         }
     } // namespace
+
+    namespace
+    {
+        // openat2 through the C library where it has it (configure: HAVE_OPENAT2),
+        // else straight through the system call. Either gives -1 and ENOSYS on a
+        // kernel without it.
+        int Openat2(int dir, const char *path, struct open_how &how)
+        {
+#ifdef HAVE_OPENAT2
+            return ::openat2(dir, path, &how, sizeof how);
+#else
+            return static_cast<int>(::syscall(SYS_openat2, dir, path, &how, sizeof how));
+#endif
+        }
+    } // namespace
+
+    int OpenBeneath(int dir, const std::string &name, int flags, mode_t mode)
+    {
+        if (name.find('\0') != std::string::npos) // c_str() would cut it short
+        {
+            errno = EINVAL;
+            return -1;
+        }
+        struct open_how how{};
+        how.flags = static_cast<std::uint64_t>(flags | O_CLOEXEC);
+        how.mode = (flags & O_CREAT) ? mode : 0;
+        how.resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;
+        for (;;)
+        {
+            const int fd = Openat2(dir, name.c_str(), how);
+            if (fd >= 0)
+                return fd;
+            if (errno == EAGAIN || errno == EINTR) // EAGAIN: a rename raced the lookup; the kernel asks to retry
+                continue;
+            if (errno != ENOSYS)
+                return -1;
+            break;
+        }
+        // No openat2 (Linux before 5.6, or a sandbox that answers ENOSYS): open one
+        // plain component only, without following a symbolic link.
+        if (name.empty() || name == "." || name == ".." || name.find('/') != std::string::npos)
+        {
+            errno = EXDEV;
+            return -1;
+        }
+        return ::openat(dir, name.c_str(), flags | O_NOFOLLOW | O_CLOEXEC, mode);
+    }
 
     EncryptedRestore::EncryptedRestore(std::string_view manifest_json, const TrustPolicy &policy)
     {
@@ -556,9 +632,13 @@ namespace tapir
                     continue;
                 }
                 p.name = parts.back();
+                if (!IsPlainName(p.name)) // it goes to renameat2, which cannot be kept beneath p.dir
+                {
+                    problem(file.file.path + ": not restored: not a usable path");
+                    continue;
+                }
                 p.temp = TempName();
-                Fd out(::openat(p.dir.get(), p.temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
-                                0600));
+                Fd out(OpenBeneath(p.dir.get(), p.temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600));
                 if (!out.valid())
                 {
                     problem(file.file.path + ": not restored: " + Errno("cannot create a file"));

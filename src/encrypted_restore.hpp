@@ -52,6 +52,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <sys/types.h>
 #include <string_view>
 #include <vector>
 
@@ -126,6 +127,16 @@ namespace tapir
         std::optional<security::HybridSecretKey> tape_secret_;
         security::Listing listing_;
     };
+
+    // Open `name` beneath the directory `dir`. The kernel refuses a path that
+    // would lead out of `dir` (a "..", an absolute path; errno EXDEV) or go
+    // through a symbolic link (ELOOP), whatever the name holds (openat2 with
+    // RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS). Where openat2 is missing (Linux
+    // before 5.6, or a sandbox that answers ENOSYS) only one plain component is
+    // opened, with O_NOFOLLOW. A name with a NUL is refused (EINVAL). O_CLOEXEC
+    // is added. Returns the descriptor, or -1 with errno set. The restore opens
+    // every directory and file it writes with this; public for its tests.
+    int OpenBeneath(int dir, const std::string &name, int flags, mode_t mode = 0);
 
 } // namespace tapir
 
