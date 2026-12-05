@@ -27,9 +27,13 @@
 #include <array>
 #include <cerrno>
 #include <cstdio>
+#include <condition_variable>
 #include <cstring>
 #include <cstdint>
+#include <deque>
 #include <map>
+#include <mutex>
+#include <thread>
 #include <span>
 #include <string>
 #include <string_view>
@@ -179,6 +183,7 @@ namespace tapir
             End,   // end of the data file (a filemark on tape, end of an ordinary file)
             Short, // fewer bytes than a block: a block of another size, or a cut file
             Error,
+            Limit, // ReadAhead only: it read as many blocks as it may and stopped
         };
 
         // One whole block. On a tape each read() returns one tape block; an
@@ -204,55 +209,252 @@ namespace tapir
             return got == block.size() ? Got::Block : Got::Short;
         }
 
-        // Feeds a data file's frames to libarchive as its tar stream.
-        struct FrameSource
+        // Reads a data file's blocks ahead on a thread of its own, a batch at a
+        // time, so the drive reads while the batch before it is opened. It reads
+        // at most `limit` blocks, and stops at the first read that does not give
+        // a whole block; why it stopped comes with the batch that ends there. At
+        // most kBuffers batches exist at a time, so it stays a little ahead only.
+        class ReadAhead
         {
-            int fd = -1;
-            EncryptedFileReader *reader = nullptr;
-            std::vector<std::byte> block;
-            std::vector<std::byte> plain;
-            bool last_seen = false;
-            std::string error; // why the stream stopped early
+        public:
+            struct Batch
+            {
+                std::vector<std::byte> blocks;
+                std::size_t count = 0;  // whole blocks in `blocks`
+                Got end = Got::Block;   // Block: more may follow; else why reading stopped after them
+                int error = 0;          // errno, for Got::Error
+            };
 
-            // Read and open the next frame into `plain`. False with `error` set if it fails.
+            ReadAhead(int fd, std::size_t block_bytes, std::size_t batch_blocks, std::uint64_t limit)
+                : fd_(fd), block_bytes_(block_bytes), batch_blocks_(batch_blocks), limit_(limit),
+                  thread_([this](std::stop_token st) { Loop(st); })
+            {
+            }
+
+            ~ReadAhead()
+            {
+                thread_.request_stop();
+                cv_.notify_all();
+            } // jthread joins once the read it may be in returns
+
+            // The next batch, in order; waits for it.
+            Batch Next()
+            {
+                std::unique_lock lock(mutex_);
+                cv_.wait(lock, [&] { return !ready_.empty(); });
+                Batch batch = std::move(ready_.front());
+                ready_.pop_front();
+                return batch;
+            }
+
+            // Give a batch's buffer back once its blocks are no longer needed.
+            void Recycle(std::vector<std::byte> buffer)
+            {
+                {
+                    std::lock_guard lock(mutex_);
+                    free_.push_back(std::move(buffer));
+                }
+                cv_.notify_all();
+            }
+
+        private:
+            static constexpr std::size_t kBuffers = 3;
+
+            void Loop(std::stop_token st)
+            {
+                std::uint64_t read = 0;
+                std::size_t buffers = 0;
+                for (;;)
+                {
+                    Batch batch;
+                    {
+                        std::unique_lock lock(mutex_);
+                        if (!cv_.wait(lock, st, [&] { return !free_.empty() || buffers < kBuffers; }))
+                            return;
+                        if (!free_.empty())
+                        {
+                            batch.blocks = std::move(free_.back());
+                            free_.pop_back();
+                        }
+                        else
+                            ++buffers;
+                    }
+                    batch.blocks.resize(batch_blocks_ * block_bytes_);
+                    while (batch.count < batch_blocks_ && !st.stop_requested())
+                    {
+                        if (read == limit_)
+                        {
+                            batch.end = Got::Limit;
+                            break;
+                        }
+                        const Got got =
+                            ReadBlock(fd_, std::span(batch.blocks).subspan(batch.count * block_bytes_, block_bytes_));
+                        if (got != Got::Block)
+                        {
+                            batch.end = got;
+                            batch.error = errno;
+                            break;
+                        }
+                        ++batch.count;
+                        ++read;
+                    }
+                    const bool done = batch.end != Got::Block || st.stop_requested();
+                    {
+                        std::lock_guard lock(mutex_);
+                        ready_.push_back(std::move(batch));
+                    }
+                    cv_.notify_all();
+                    if (done)
+                        return;
+                }
+            }
+
+            int fd_;
+            std::size_t block_bytes_;
+            std::size_t batch_blocks_;
+            std::uint64_t limit_;
+            std::mutex mutex_;
+            std::condition_variable_any cv_;
+            std::deque<Batch> ready_;
+            std::vector<std::vector<std::byte>> free_;
+            std::jthread thread_; // last: starts after everything it uses
+        };
+
+        // Feeds a data file's frames to libarchive as its tar stream: the blocks
+        // after the header come from ReadAhead and are opened a batch at a time.
+        class FrameSource
+        {
+        public:
+            // `fd` is positioned just after the header blocks, which `reader` has
+            // had. At most `limit` blocks are read from it, `batch` at a time.
+            FrameSource(int fd, EncryptedFileReader &reader, std::size_t block_bytes, std::size_t batch,
+                        std::uint64_t limit)
+                : reader_(reader), block_bytes_(block_bytes), frame_bytes_(reader.frame_bytes()), batch_(batch),
+                  plain_(batch_ * frame_bytes_), steps_(batch_), ahead_(fd, block_bytes, batch_, limit)
+            {
+            }
+
+            ~FrameSource() { SecureWipe(plain_); }
+
+            // Open the next frame into frame(). False with error() set if it fails.
             bool Next()
             {
-                const std::uint64_t number = reader->blocks();
-                switch (ReadBlock(fd, block))
+                for (;;)
                 {
-                case Got::Block: break;
-                case Got::End: error = "the data file ends before its last block"; return false;
-                case Got::Short: error = "block " + std::to_string(number) + " is not a whole block"; return false;
-                case Got::Error: error = Errno(("block " + std::to_string(number) + " cannot be read").c_str()); return false;
+                    if (pos_ < fed_)
+                    {
+                        const std::uint64_t number = first_ + pos_;
+                        const EncryptedFileReader::Step step = steps_[pos_];
+                        frame_ = std::span(plain_).subspan(pos_ * frame_bytes_, frame_bytes_);
+                        ++pos_;
+                        switch (step)
+                        {
+                        case EncryptedFileReader::Step::Data: return true;
+                        case EncryptedFileReader::Step::LastData: last_seen_ = true; return true;
+                        case EncryptedFileReader::Step::Damaged:
+                            error_ = "block " + std::to_string(number) +
+                                     " does not decrypt: it is damaged, or was not written for this place";
+                            return false;
+                        case EncryptedFileReader::Step::Header:
+                        case EncryptedFileReader::Step::AfterEnd: break;
+                        }
+                        error_ = "block " + std::to_string(number) + " is out of place";
+                        return false;
+                    }
+                    if (end_ != Got::Block)
+                    {
+                        const std::string number = std::to_string(reader_.blocks());
+                        switch (end_)
+                        {
+                        case Got::End: error_ = "the data file ends before its last block"; break;
+                        case Got::Short: error_ = "block " + number + " is not a whole block"; break;
+                        case Got::Error:
+                            errno = end_errno_;
+                            error_ = Errno(("block " + number + " cannot be read").c_str());
+                            break;
+                        case Got::Limit:
+                        case Got::Block: error_ = "it has more blocks than its statement says"; break;
+                        }
+                        return false;
+                    }
+                    Load();
                 }
-                switch (reader->Feed(block, plain))
-                {
-                case EncryptedFileReader::Step::Data: return true;
-                case EncryptedFileReader::Step::LastData: last_seen = true; return true;
-                case EncryptedFileReader::Step::Damaged:
-                    error = "block " + std::to_string(number) +
-                            " does not decrypt: it is damaged, or was not written for this place";
-                    return false;
-                case EncryptedFileReader::Step::Header:
-                case EncryptedFileReader::Step::AfterEnd: break;
-                }
-                error = "block " + std::to_string(number) + " is out of place";
-                return false;
             }
+
+            // What follows the last frame: End for a data file that ends there.
+            // Sets errno for Got::Error.
+            Got AfterLast()
+            {
+                if (pos_ < count_)
+                    return Got::Block; // more blocks in the batch the last frame came in
+                for (;;)
+                {
+                    if (end_ != Got::Block)
+                    {
+                        errno = end_errno_;
+                        // At the limit nothing more was read; the block count, checked
+                        // next, tells whether the file is longer than its statement.
+                        return end_ == Got::Limit ? Got::End : end_;
+                    }
+                    Load();
+                    if (count_ > 0)
+                        return Got::Block;
+                }
+            }
+
+            std::span<const std::byte> frame() const noexcept { return frame_; }
+            bool last_seen() const noexcept { return last_seen_; }
+            const std::string &error() const noexcept { return error_; }
+
+        private:
+            // The next batch from ReadAhead, opened. After the last frame its
+            // blocks are only counted.
+            void Load()
+            {
+                ReadAhead::Batch batch = ahead_.Next();
+                first_ = reader_.blocks();
+                count_ = batch.count;
+                end_ = batch.end;
+                end_errno_ = batch.error;
+                pos_ = 0;
+                fed_ = count_ == 0 || last_seen_
+                           ? 0
+                           : reader_.FeedMany(std::span(batch.blocks).first(count_ * block_bytes_),
+                                              std::span(plain_).first(count_ * frame_bytes_),
+                                              std::span(steps_).first(count_));
+                ahead_.Recycle(std::move(batch.blocks));
+            }
+
+            EncryptedFileReader &reader_;
+            std::size_t block_bytes_;
+            std::size_t frame_bytes_;
+            std::size_t batch_;
+            std::vector<std::byte> plain_; // the batch's frames, opened
+            std::vector<EncryptedFileReader::Step> steps_;
+            std::uint64_t first_ = 0;  // block number of the batch's first block
+            std::size_t count_ = 0;    // blocks in the batch
+            std::size_t fed_ = 0;      // blocks the reader took (fewer after a damaged one)
+            std::size_t pos_ = 0;      // next frame to hand out
+            Got end_ = Got::Block;     // why reading stopped after this batch, if it did
+            int end_errno_ = 0;
+            std::span<const std::byte> frame_;
+            bool last_seen_ = false;
+            std::string error_; // why the stream stopped early
+            ReadAhead ahead_;   // last: its thread starts after the rest is set up
         };
 
         la_ssize_t ReadCallback(struct archive *a, void *client, const void **buffer)
         {
             auto *src = static_cast<FrameSource *>(client);
-            if (src->last_seen || !src->error.empty())
+            if (src->last_seen() || !src->error().empty())
                 return 0;
             if (!src->Next())
             {
-                archive_set_error(a, EIO, "%s", src->error.c_str());
+                archive_set_error(a, EIO, "%s", src->error().c_str());
                 return -1;
             }
-            *buffer = src->plain.data();
-            return static_cast<la_ssize_t>(src->plain.size());
+            *buffer = src->frame().data();
+            return static_cast<la_ssize_t>(src->frame().size());
         }
 
         // Copy the current member's data into `fd`, hashing it. Holes in a sparse
@@ -567,17 +769,17 @@ namespace tapir
         std::vector<bool> seen(plan.files.size(), false);
         std::vector<Pending> waiting; // written, but with no SHA-256 to check: wait for the root
 
-        FrameSource source;
-        source.fd = fd;
-        source.reader = &reader;
-        source.block.resize(B);
-        source.plain.resize(reader.frame_bytes());
+        // Never more than the statement's blocks and one more, which on a good
+        // data file is the end (the filemark), as reading block by block found it.
+        const std::uint64_t limit = st.block_count > header_blocks ? st.block_count - header_blocks + 1 : 1;
+        FrameSource source(fd, reader, B,
+                           options.batch_blocks ? options.batch_blocks : DefaultBatchFrames(st.block_factor), limit);
 
         ArchiveReadPtr a(archive_read_new());
         archive_read_support_format_tar(a.get());
         std::string stream_problem;
         if (archive_read_open(a.get(), &source, nullptr, ReadCallback, nullptr) != ARCHIVE_OK)
-            stream_problem = source.error.empty() ? "its tar stream cannot be read" : source.error;
+            stream_problem = source.error().empty() ? "its tar stream cannot be read" : source.error();
         else
         {
             struct archive_entry *e = nullptr;
@@ -660,7 +862,7 @@ namespace tapir
                         error = Errno("cannot write");
                     Discard(p);
                     problem(file.file.path + ": not restored: " + error);
-                    if (!copied && !source.error.empty())
+                    if (!copied && !source.error().empty())
                         break; // the stream itself failed; nothing more comes
                     continue;
                 }
@@ -694,21 +896,22 @@ namespace tapir
             if (r != ARCHIVE_EOF && stream_problem.empty())
             {
                 const char *why = archive_error_string(a.get());
-                stream_problem = !source.error.empty() ? source.error
+                stream_problem = !source.error().empty() ? source.error()
                                                        : std::string("its tar stream is malformed: ") +
                                                              (why ? why : "tar error");
             }
         }
 
         // ·· read on to the end, so the whole data file is checked against its statement ··
-        while (stream_problem.empty() && !source.last_seen)
+        while (stream_problem.empty() && !source.last_seen())
             if (!source.Next())
-                stream_problem = source.error;
+                stream_problem = source.error();
         if (stream_problem.empty())
         {
-            switch (ReadBlock(fd, source.block))
+            switch (source.AfterLast())
             {
-            case Got::End: break;
+            case Got::End:
+            case Got::Limit: break;
             case Got::Error: stream_problem = Errno("cannot read past its last block"); break;
             case Got::Block:
             case Got::Short: stream_problem = "it goes on after its last block"; break;

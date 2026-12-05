@@ -187,6 +187,9 @@ static void make_tar(const std::string &tar_path, const std::vector<std::pair<st
     archive_write_close(a.get());
 }
 
+// Blocks a restore reads and opens together (RestoreOptions::batch_blocks); 0 for the default.
+static std::size_t g_batch = 0;
+
 // Run every plan against the tape files (or the files `source` names instead).
 struct Outcome
 {
@@ -213,6 +216,7 @@ static Outcome restore(const EncryptedRestore &r, const std::vector<std::string>
     RestoreOptions options;
     options.destination = dest;
     options.overwrite = overwrite;
+    options.batch_blocks = g_batch;
     options.on_restored = [&](const ListedFile &f) { out.restored_paths.push_back(f.file.path); };
     for (const RestorePlan &plan : r.Plan(select))
     {
@@ -375,6 +379,19 @@ static void test_restore()
         CHECK(::stat("out_all/delta.dat", &st) == 0 && (st.st_mode & 0777) == 0640 && st.st_mtime == 1700000000);
     }
 
+    std::puts("-- restore everything a few blocks at a time: the same files");
+    for (const std::size_t batch : {1, 2, 3})
+    {
+        g_batch = batch;
+        const std::string dest = "out_batch" + std::to_string(batch);
+        const Outcome o = restore(r, {}, dest);
+        CHECK(o.all_verified && o.problems.empty() && o.restored == 7);
+        CHECK(read_text(dest + "/dir/beta.bin") == t.beta && read_text(dest + "/" + t.long_name) == t.long_content);
+        CHECK(read_text(dest + "/nosha.txt") == t.nosha && read_text(dest + "/dir/epsilon") == t.epsilon);
+        CHECK(regular_files(dest) == 7 && no_leftovers(dest));
+    }
+    g_batch = 0;
+
     // ·· a part ··
     std::puts("-- restore a part: a directory takes what is under it, nothing else is read");
     {
@@ -415,40 +432,48 @@ static void test_restore()
     CHECK(header_length.has_value());
     const std::size_t h = header_length ? (*header_length + B - 1) / B : 1;
 
+    // Each with the default batch, and a few blocks at a time so a damaged,
+    // missing or extra block also falls on a batch's edge.
+    for (const std::size_t batch : {0, 1, 2, 3})
+    {
+    g_batch = batch;
+    const auto out = [&](const char *name) { return "out_" + std::string(name) + std::to_string(batch); };
     std::puts("-- a damaged block: files before it are restored, the rest are not");
     {
         std::vector<std::byte> damaged = file1;
         damaged[(h + 1) * B + 100] ^= std::byte{0x01}; // the second frame: inside dir/beta.bin
         write_bytes("damaged.1", damaged);
-        const Outcome o = restore(r, {}, "out_damaged", false, [&](std::uint32_t n) {
+        const Outcome o = restore(r, {}, out("damaged"), false, [&](std::uint32_t n) {
             return n == 1 ? std::string("damaged.1") : tape_file(n);
         });
         CHECK(!o.all_verified && o.mentions("does not decrypt"));
-        CHECK(fs::exists("out_damaged/alpha.txt") && fs::exists("out_damaged/delta.dat")); // other data files
-        CHECK(!fs::exists("out_damaged/dir/beta.bin") && !fs::exists("out_damaged/nosha.txt"));
+        CHECK(fs::exists(out("damaged") + "/alpha.txt") && fs::exists(out("damaged") + "/delta.dat")); // other data files
+        CHECK(!fs::exists(out("damaged") + "/dir/beta.bin") && !fs::exists(out("damaged") + "/nosha.txt"));
         CHECK(o.mentions("dir/beta.bin: not restored") && o.mentions("broke off before it"));
-        CHECK(no_leftovers("out_damaged"));
+        CHECK(no_leftovers(out("damaged")));
     }
 
     std::puts("-- a cut data file and a lengthened one do not verify; a file without checksum is held back");
     {
         write_bytes("cut.1", std::span(file1).first(file1.size() - B));
-        Outcome o = restore(r, {"dir", "nosha.txt"}, "out_cut", false, [&](std::uint32_t n) {
+        Outcome o = restore(r, {"dir", "nosha.txt"}, out("cut"), false, [&](std::uint32_t n) {
             return n == 1 ? std::string("cut.1") : tape_file(n);
         });
         CHECK(!o.all_verified && o.mentions("ends before its last block"));
-        CHECK(!fs::exists("out_cut/nosha.txt") && no_leftovers("out_cut"));
+        CHECK(!fs::exists(out("cut") + "/nosha.txt") && no_leftovers(out("cut")));
 
         std::vector<std::byte> longer = file1;
         longer.insert(longer.end(), file1.end() - static_cast<std::ptrdiff_t>(B), file1.end());
         write_bytes("longer.1", longer);
-        o = restore(r, {"dir", "nosha.txt"}, "out_longer", false, [&](std::uint32_t n) {
+        o = restore(r, {"dir", "nosha.txt"}, out("longer"), false, [&](std::uint32_t n) {
             return n == 1 ? std::string("longer.1") : tape_file(n);
         });
         CHECK(!o.all_verified && o.mentions("goes on after its last block"));
-        CHECK(fs::exists("out_longer/dir/beta.bin")); // its checksum matched the signed list
-        CHECK(!fs::exists("out_longer/nosha.txt") && o.mentions("nosha.txt: not restored: the file list has no checksum"));
+        CHECK(fs::exists(out("longer") + "/dir/beta.bin")); // its checksum matched the signed list
+        CHECK(!fs::exists(out("longer") + "/nosha.txt") && o.mentions("nosha.txt: not restored: the file list has no checksum"));
     }
+    }
+    g_batch = 0;
 
     std::puts("-- a data file from another session is refused at its header");
     {
@@ -487,6 +512,37 @@ static void test_restore()
         o = restore(older, {"alpha.txt"}, "out_forged_alpha", false, [&](std::uint32_t) { return std::string("forged.1"); });
         CHECK(o.restored == 0 && o.mentions("contents do not match the signed file list"));
         CHECK(!fs::exists("out_forged_alpha/alpha.txt") && no_leftovers("out_forged_alpha"));
+    }
+
+    std::puts("-- frames added with the data key after the signed end: reading stops at the statement's count");
+    {
+        // The signed last frame re-sealed as an ordinary one, two more after it:
+        // the reader may read one block past the statement, then stops.
+        const auto m = ManifestFromJson(t.json);
+        const UnwrapResult opened = UnwrapTapeKey(cards[1], m->genesis.keys);
+        const SessionReadKeys keys = OpenSession(*opened.tape_secret, m->genesis.keys.tape_pub, m->genesis.uuid,
+                                                 SessionRecordOf(m->groups[0]));
+        const std::size_t n = file1.size() / B;
+        std::vector<std::byte> extended = file1;
+        std::vector<std::byte> plain(P);
+        const std::span<std::byte> last = std::span(extended).subspan((n - 1) * B, B);
+        CHECK(OpenFrame(keys.data_key.span(), m->genesis.uuid, 1, n - 1, true, last, plain));
+        SealFrame(keys.data_key.span(), m->genesis.uuid, 1, n - 1, false, plain, last);
+        std::fill(plain.begin(), plain.end(), std::byte{0});
+        std::vector<std::byte> extra(B);
+        SealFrame(keys.data_key.span(), m->genesis.uuid, 1, n, false, plain, extra);
+        extended.insert(extended.end(), extra.begin(), extra.end());
+        SealFrame(keys.data_key.span(), m->genesis.uuid, 1, n + 1, true, plain, extra);
+        extended.insert(extended.end(), extra.begin(), extra.end());
+        write_bytes("extended.1", extended);
+        for (const std::size_t batch : {0, 1, 2, 3})
+        {
+            g_batch = batch;
+            const Outcome o = restore(r, {"dir"}, "out_extended" + std::to_string(batch), false,
+                                      [&](std::uint32_t k) { return k == 1 ? std::string("extended.1") : tape_file(k); });
+            CHECK(!o.all_verified && o.mentions("more blocks than its statement says"));
+        }
+        g_batch = 0;
     }
 
     std::puts("-- an older manifest still restores its own state (a restore cannot tell it is not the newest)");

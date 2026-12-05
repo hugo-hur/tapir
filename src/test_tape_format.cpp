@@ -14,9 +14,12 @@
 #include "crypto.hpp"
 #include "tape_format.hpp"
 #include "tape_keys.hpp"
+#include "tape_stream.hpp"
+#include "parallel.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -25,10 +28,13 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
 using namespace tapir::security;
+using tapir::StreamPool;
+using tapir::WorkerPool;
 using tapir::security::testing::SimIssuerCard;
 using tapir::security::testing::CertifyIssuer;
 
@@ -483,6 +489,216 @@ static void test_statement_bytes()
 
 // ── a whole tape, in memory ───────────────────────────────────────────────────
 
+// ── the stream, a batch at a time ─────────────────────────────────────────────
+
+static void test_worker_pool()
+{
+    std::puts("-- worker pool: every piece once, on any number of helpers; an exception reaches the caller");
+    for (const unsigned helpers : {0u, 1u, 3u})
+    {
+        WorkerPool pool(helpers);
+        bool each_once = true;
+        for (const std::size_t n : {std::size_t{0}, std::size_t{1}, std::size_t{2}, std::size_t{5}, std::size_t{1000}})
+        {
+            std::vector<std::atomic<int>> hits(n);
+            pool.Run(n, [&](std::size_t i) { hits[i].fetch_add(1); });
+            each_once = each_once && std::all_of(hits.begin(), hits.end(), [](const auto &h) { return h.load() == 1; });
+        }
+        CHECK(each_once);
+        std::string what;
+        try
+        {
+            pool.Run(100, [](std::size_t i) {
+                if (i == 37)
+                    throw std::runtime_error("piece 37");
+            });
+        }
+        catch (const std::runtime_error &e)
+        {
+            what = e.what();
+        }
+        CHECK(what == "piece 37");
+        std::atomic<int> after{0};
+        pool.Run(10, [&](std::size_t) { after.fetch_add(1); });
+        CHECK(after.load() == 10); // still usable
+    }
+    // Threads sharing a pool take turns.
+    WorkerPool pool(2);
+    std::atomic<long> sum{0};
+    {
+        std::vector<std::jthread> users;
+        for (int t = 0; t < 4; ++t)
+            users.emplace_back([&] {
+                for (int r = 0; r < 50; ++r)
+                    pool.Run(64, [&](std::size_t i) { sum.fetch_add(static_cast<long>(i)); });
+            });
+    }
+    CHECK(sum.load() == 4L * 50 * (63 * 64 / 2));
+    CHECK(StreamPool().helpers() <= 15);
+}
+
+// EncryptedFileWriter and EncryptedFileReader::FeedMany against the frame by
+// frame reference (write_data_file, Feed): the same blocks, root and plaintext
+// whatever the batch size and however the stream comes in pieces.
+static void test_stream(const SessionHeader &header, const WriteSession &session)
+{
+    const std::size_t P = FramePlainBytes(header.block_factor);
+    const auto sink_into = [](std::vector<std::vector<std::byte>> &blocks) {
+        return [&blocks](std::span<const std::byte> b) {
+            blocks.emplace_back(b.begin(), b.end());
+            return true;
+        };
+    };
+
+    std::puts("-- stream: the writer's batches give the blocks frame by frame gives");
+    {
+        const std::vector<std::size_t> sizes{0,         1,         P - 1,     P,         P + 1,         2 * P,
+                                             3 * P,     3 * P + 1, 7 * P - 1, 7 * P,     7 * P + 1,     20 * P + 5};
+        std::size_t runs = 0, same = 0;
+        for (const std::size_t size : sizes)
+        {
+            const std::vector<std::byte> tar = pattern(size, static_cast<unsigned>(size % 251));
+            // An empty stream still ends in a last frame: one frame of zero bytes.
+            const DataFile ref = write_data_file(header, session, size ? tar : std::vector<std::byte>(P));
+            for (const std::size_t batch : {1, 2, 3, 7, 0})
+            {
+                std::vector<std::vector<std::byte>> got;
+                bool ok = true;
+                DataFileSummary sum;
+                {
+                    EncryptedFileWriter w(header, session, sink_into(got), batch);
+                    std::size_t off = 0, piece = 1; // pieces of changing sizes: frame edges fall anywhere
+                    while (off < tar.size())
+                    {
+                        const std::size_t n = std::min(piece, tar.size() - off);
+                        ok = w.Write(std::span(tar).subspan(off, n)) && ok;
+                        off += n;
+                        piece = piece * 3 + 7 > 2 * P ? 1 : piece * 3 + 7;
+                    }
+                    ok = w.Finish(sum) && ok;
+                }
+                ++runs;
+                if (ok && got == ref.blocks && sum.block_count == ref.blocks.size() &&
+                    sum.header_blocks == ref.header_blocks && sum.root == ref.root)
+                    ++same;
+                else
+                    std::fprintf(stderr, "   differs: stream of %zu bytes, batch %zu\n", size, batch);
+            }
+        }
+        CHECK(runs == same);
+        std::printf("   %zu stream sizes x 5 batch sizes\n", sizes.size());
+    }
+
+    std::puts("-- stream: a sink that fails is not called again, and the file does not finish");
+    {
+        const std::vector<std::byte> tar = pattern(20 * P, 9);
+        const DataFile ref = write_data_file(header, session, tar);
+        const std::size_t h = ref.header_blocks;
+        bool held = true;
+        for (const std::size_t fail_at : {h, h + 1, h + 4, ref.blocks.size() - 1})
+            for (const std::size_t batch : {1, 3, 0})
+            {
+                std::size_t calls = 0;
+                EncryptedFileWriter w(
+                    header, session, [&](std::span<const std::byte>) { return calls++ != fail_at; }, batch);
+                for (std::size_t off = 0; off < tar.size(); off += P)
+                    (void)w.Write(std::span(tar).subspan(off, P));
+                DataFileSummary sum;
+                const bool finished = w.Finish(sum);
+                if (finished || calls != fail_at + 1)
+                {
+                    held = false;
+                    std::fprintf(stderr, "   sink failing at block %zu, batch %zu: finished=%d calls=%zu\n", fail_at,
+                                 batch, finished, calls);
+                }
+            }
+        CHECK(held);
+        bool threw = false;
+        try
+        {
+            EncryptedFileWriter w(header, session, [](std::span<const std::byte>) { return false; });
+        }
+        catch (const std::runtime_error &)
+        {
+            threw = true;
+        }
+        CHECK(threw); // a header block refused
+        // A writer dropped before Finish stops; what reached the sink is a prefix.
+        std::vector<std::vector<std::byte>> got;
+        {
+            EncryptedFileWriter w(header, session, sink_into(got), 2);
+            (void)w.Write(std::span(tar).first(9 * P + 3));
+        }
+        CHECK(got.size() <= ref.blocks.size() && std::equal(got.begin(), got.end(), ref.blocks.begin()));
+    }
+
+    std::puts("-- stream: FeedMany gives what Feed gives: header blocks, a damaged block, blocks after the end");
+    {
+        DataFile good = write_data_file(header, session, pattern(9 * P + 17, 4));
+        good.blocks.push_back(good.blocks.back()); // a block after the last frame
+        DataFile damaged = good;
+        damaged.blocks[good.header_blocks + 5][100] ^= std::byte{0x01};
+        std::size_t runs = 0, same = 0;
+        for (const DataFile *f : {&good, &damaged})
+            for (const std::size_t chunk : {1, 2, 3, 4, 6, 100})
+            {
+                using Step = EncryptedFileReader::Step;
+                EncryptedFileReader one(session.uuid, session.record.generation, header.block_factor, f->header_blocks,
+                                        session.data_key.span());
+                std::vector<Step> want;
+                std::vector<std::byte> want_plain;
+                for (const auto &block : f->blocks)
+                {
+                    std::vector<std::byte> plain(P);
+                    const Step step = one.Feed(block, plain);
+                    want.push_back(step);
+                    if (step == Step::Data || step == Step::LastData)
+                        want_plain.insert(want_plain.end(), plain.begin(), plain.end());
+                    if (step == Step::Damaged)
+                        break;
+                }
+
+                EncryptedFileReader many(session.uuid, session.record.generation, header.block_factor,
+                                         f->header_blocks, session.data_key.span());
+                std::vector<Step> got;
+                std::vector<std::byte> got_plain;
+                bool wiped = true;
+                for (std::size_t k = 0; k < f->blocks.size();)
+                {
+                    const std::size_t n = std::min(chunk, f->blocks.size() - k);
+                    std::vector<std::byte> blocks;
+                    for (std::size_t i = 0; i < n; ++i)
+                        blocks.insert(blocks.end(), f->blocks[k + i].begin(), f->blocks[k + i].end());
+                    std::vector<std::byte> plain(n * P, std::byte{0x55});
+                    std::vector<Step> steps(n);
+                    const std::size_t taken = many.FeedMany(blocks, plain, steps);
+                    for (std::size_t i = 0; i < taken; ++i)
+                    {
+                        got.push_back(steps[i]);
+                        if (steps[i] == Step::Data || steps[i] == Step::LastData)
+                            got_plain.insert(got_plain.end(), plain.begin() + static_cast<std::ptrdiff_t>(i * P),
+                                             plain.begin() + static_cast<std::ptrdiff_t>((i + 1) * P));
+                    }
+                    if (steps[taken - 1] == Step::Damaged)
+                    {
+                        wiped = all_zero(std::span(plain).subspan((taken - 1) * P));
+                        break;
+                    }
+                    k += n;
+                }
+                ++runs;
+                if (got == want && got_plain == want_plain && wiped && many.blocks() == one.blocks() &&
+                    many.complete() == one.complete() && many.Root() == one.Root())
+                    ++same;
+                else
+                    std::fprintf(stderr, "   differs: %s file, %zu blocks at a time\n",
+                                 f == &good ? "good" : "damaged", chunk);
+            }
+        CHECK(runs == same);
+        CHECK(std::count(damaged.blocks.begin(), damaged.blocks.end(), damaged.blocks[good.header_blocks + 5]) == 1);
+    }
+}
+
 static void test_tape()
 {
     // The client's cards, the provider's issuer card.
@@ -515,6 +731,7 @@ static void test_tape()
     CHECK(file1.header_blocks >= 1 && file1.blocks.size() == file1.header_blocks + 3);
     CHECK(std::all_of(file1.blocks.begin(), file1.blocks.end(), [&](const auto &b) { return b.size() == B; }));
     std::printf("   header: %zu blocks of %zu bytes\n", file1.header_blocks, B);
+    test_stream(header1, s1);
 
     // The header in a large block: usually one block is enough.
     {
@@ -853,6 +1070,7 @@ int main()
     test_hash_tree();
     test_rfc6962();
     test_statement_bytes();
+    test_worker_pool();
     test_tape();
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

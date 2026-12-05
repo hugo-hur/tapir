@@ -16,6 +16,12 @@
 //            a file that stops before its marked last frame is noticed.
 //
 // Both sides build the hash tree as the blocks go by.
+//
+// Sealing or opening a frame and hashing its block depend only on that block
+// and its number, so both are done a batch of frames at a time on all cores
+// (StreamPool). The writer hands sealed batches to a thread of its own that
+// calls the sink, so the drive writes one batch while the next is sealed. The
+// blocks, their order and the hash tree are the same as one at a time.
 
 #ifndef TAPIR_TAPE_STREAM_HPP
 #define TAPIR_TAPE_STREAM_HPP
@@ -27,6 +33,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -44,13 +51,26 @@ namespace tapir::security
         Hash root{};                     // hash tree root over all blocks
     };
 
+    // Frames per batch for a blocking factor: about 4 MiB of blocks.
+    std::size_t DefaultBatchFrames(std::uint32_t block_factor) noexcept;
+
+    class SinkThread; // tape_stream.cpp: calls the sink for sealed batches, in order
+
     class EncryptedFileWriter
     {
     public:
-        // Encodes the header and writes its blocks through `sink` right away.
-        // `session` must outlive the writer. Throws std::runtime_error if the
-        // sink refuses a header block.
-        EncryptedFileWriter(const SessionHeader &header, const WriteSession &session, BlockSink sink);
+        // Encodes the header and writes its blocks through `sink` right away,
+        // on this thread. The frames' blocks go to `sink` from a thread of the
+        // writer's own, in order, one call at a time, until Finish returns or the
+        // writer is destroyed. `session` must outlive the writer. `batch_frames`
+        // is how many frames are sealed together (0: DefaultBatchFrames). Throws
+        // std::runtime_error if the sink refuses a header block.
+        EncryptedFileWriter(const SessionHeader &header, const WriteSession &session, BlockSink sink,
+                            std::size_t batch_frames = 0);
+        // Blocks still waiting for the sink are dropped (the file is unfinished).
+        ~EncryptedFileWriter();
+        EncryptedFileWriter(const EncryptedFileWriter &) = delete;
+        EncryptedFileWriter &operator=(const EncryptedFileWriter &) = delete;
 
         // The number of the first frame, known as soon as the header is written.
         std::uint64_t header_blocks() const noexcept { return header_blocks_; }
@@ -58,27 +78,34 @@ namespace tapir::security
         std::size_t frame_bytes() const noexcept { return frame_bytes_; }
 
         // Append tar-stream bytes, in pieces of any size. Returns false once the
-        // sink has failed; nothing more is written after that.
+        // sink is known to have failed, which may be a batch or two after the
+        // block it refused; the sink gets nothing more after that.
         bool Write(std::span<const std::byte> data);
 
-        // Seal what is pending as the last frame and return the summary. A data
-        // file always ends in a last frame, even when the stream was empty.
-        // Returns false if the sink failed; the summary is then not valid.
-        // Call exactly once.
+        // Seal what is pending, the final frame marked as the last, wait until
+        // the sink has had every block, and return the summary. A data file
+        // always ends in a last frame, even when the stream was empty. Returns
+        // false if the sink failed; the summary is then not valid. Call exactly
+        // once.
         bool Finish(DataFileSummary &summary);
 
     private:
-        bool Emit(bool last);
+        // Seal the first `frames` frames of plain_, the final one marked last if
+        // `last`, add their leaves and queue their blocks for the sink.
+        bool SealBatch(std::size_t frames, bool last);
+        bool failed() const noexcept;
 
         const WriteSession &session_;
-        BlockSink sink_;
         std::size_t frame_bytes_;
+        std::size_t block_bytes_;
+        std::size_t batch_frames_;
         std::uint64_t header_blocks_ = 0;
         std::uint64_t next_block_ = 0;
-        std::vector<std::byte> pending_; // plaintext of the frame being filled, up to frame_bytes_
-        std::vector<std::byte> block_;   // reused output buffer, one tape block
+        std::vector<std::byte> plain_; // the batch being filled: batch_frames_ frames of plaintext
+        std::size_t filled_ = 0;       // bytes of plain_ in use
+        std::vector<Hash> leaves_;     // reused: the batch's leaf hashes
         MerkleBuilder tree_;
-        bool failed_ = false;
+        std::unique_ptr<SinkThread> sink_;
         bool finished_ = false;
     };
 
@@ -103,6 +130,16 @@ namespace tapir::security
         };
         // Feed the next block of the file. `plaintext.size()` must be frame_bytes().
         Step Feed(std::span<const std::byte> block, std::span<std::byte> plaintext);
+
+        // Feed the next steps.size() blocks at once, opened on all cores (StreamPool).
+        // `blocks` holds them back to back, block_factor * 512 bytes each, and
+        // `plaintext` gets one frame per block, back to back. Each step is what
+        // Feed would return for that block, except that it stops after a Damaged
+        // one: returns how many blocks it took, that one included. The blocks
+        // after it are not taken (feed them again, or not); their plaintext is
+        // wiped and their steps say nothing.
+        std::size_t FeedMany(std::span<const std::byte> blocks, std::span<std::byte> plaintext,
+                             std::span<Step> steps);
 
         // True once the marked last frame has been read: the file is complete.
         bool complete() const noexcept { return complete_; }

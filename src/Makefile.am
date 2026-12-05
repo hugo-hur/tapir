@@ -12,7 +12,7 @@ if TAPIR_ENCRYPTION
 libtapir_a_SOURCES += crypto.cpp crypto.hpp lms.cpp lms.hpp card.cpp card.hpp card_apdu.cpp card_apdu.hpp trust.cpp trust.hpp \
                       tape_keys.cpp tape_keys.hpp \
                       tape_format.cpp tape_format.hpp tape_manifest.cpp tape_manifest.hpp \
-                      tape_stream.cpp tape_stream.hpp session_entries.cpp session_entries.hpp \
+                      tape_stream.cpp tape_stream.hpp parallel.cpp parallel.hpp session_entries.cpp session_entries.hpp \
                       encrypted_append.cpp encrypted_append.hpp encrypted_restore.cpp encrypted_restore.hpp \
                       soft_card_file.cpp soft_card_file.hpp \
                       byte_writer.hpp json_codec.hpp

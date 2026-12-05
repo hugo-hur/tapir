@@ -79,6 +79,9 @@ namespace tapir
         bool overwrite = false;  // replace files that exist there; otherwise they are left alone and reported
         // Called for every file once it is in place under its name.
         std::function<void(const security::ListedFile &file)> on_restored;
+        // Blocks read ahead and opened together; 0 for about 4 MiB. Tests use
+        // small batches to reach their edges with small files.
+        std::size_t batch_blocks = 0;
     };
 
     struct RestoreReport
