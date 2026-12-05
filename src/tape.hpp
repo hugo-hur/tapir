@@ -313,6 +313,10 @@ namespace tapir
 
     private:
         bool position_latest_manifest();
+        // After reading part of `tape_file`: a read that stopped inside it leaves
+        // the tape there, so step to the start of the next file (plan_seek assumes
+        // the start of a file). If the read reached the filemark, nothing moves.
+        void leave_tape_file(int tape_file);
         // The probe of find_latest_manifest: reads the start of one tape file.
         TapeFileKind probe_tape_file(int tape_file, std::string &manifest);
         bool position_data(int tape_file);

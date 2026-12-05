@@ -431,15 +431,22 @@ namespace tapir
         return r == ARCHIVE_EOF;
     }
 
+    void Tape::leave_tape_file(int tape_file)
+    {
+        if (file_number() == tape_file && !fsf(1))
+            current_file_ = -1;
+    }
+
     bool Tape::read_latest_manifest(std::string &out)
     {
         if (!position_latest_manifest())
             return false;
+        const int last = file_number();
         const bool ok = read_manifest_body(dev_, mbf_, out, true);
-        // Query actual post-read position from the driver. The st driver crosses the
-        // filemark on fd close, so we land at the start of the next tape file; that
-        // value lets position_data stream forward without rewinding.
-        file_number();
+        // A whole index is read to its filemark, and the tape is then at the start
+        // of the next tape file. A file that is not an index is left after its
+        // first header, inside the file; the drive still names that file.
+        leave_tape_file(last);
         return ok;
     }
 
@@ -447,8 +454,9 @@ namespace tapir
     {
         if (!position_latest_manifest())
             return false;
+        const int last = file_number();
         const bool ok = read_manifest_body(dev_, mbf_, out, false);
-        file_number();
+        leave_tape_file(last);
         return ok;
     }
 
@@ -463,10 +471,7 @@ namespace tapir
                 return false;
             ok = read(fd.get());
         }
-        // A read that stopped inside the tape file leaves the tape there; step to
-        // the start of the next one, as plan_seek assumes the start of a file.
-        if (file_number() == tape_file && !fsf(1))
-            current_file_ = -1;
+        leave_tape_file(tape_file);
         return ok;
     }
 
@@ -475,7 +480,7 @@ namespace tapir
         if (!position_data(tape_file))
             return false;
         const bool ok = read_manifest_body(dev_, mbf_, out, false); // no magic req — admin op
-        file_number(); // capture post-read position (see read_latest_manifest)
+        leave_tape_file(tape_file);
         return ok;
     }
 
