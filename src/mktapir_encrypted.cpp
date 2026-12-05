@@ -237,8 +237,16 @@ namespace tapir::mk
             while ((r = archive_read_next_header(in.get(), &entry)) == ARCHIVE_OK || r == ARCHIVE_WARN)
             {
                 if (archive_entry_filetype(entry) == AE_IFREG && archive_entry_hardlink(entry) == nullptr)
-                    if (const char *name = archive_entry_pathname(entry))
+                {
+                    // As tar_io reads names: UTF-8 if libarchive has it, else the bytes
+                    // (under the C locale archive_entry_pathname alone gives NULL for
+                    // a non-ASCII name, and the name would be missed).
+                    const char *name = archive_entry_pathname_utf8(entry);
+                    if (!name)
+                        name = archive_entry_pathname(entry);
+                    if (name)
                         names.push_back(tar_member_name(name));
+                }
                 archive_read_data_skip(in.get());
             }
             return r == ARCHIVE_EOF;

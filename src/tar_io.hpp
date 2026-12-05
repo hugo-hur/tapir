@@ -16,6 +16,7 @@
 #include <ctime>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 struct archive; // libarchive (opaque)
@@ -36,6 +37,10 @@ namespace tapir
     // The member name the helpers below give a path: a leading "./" or "/" is
     // stripped. For callers that need to know a member's name before it is written.
     std::string tar_member_name(const std::string &path);
+
+    // True if `s` is well-formed UTF-8. Member names must be: indexes and file
+    // lists are JSON. A name that is not is refused when a tar is written.
+    bool is_utf8(std::string_view s);
 
     // Read a whole member into memory (e.g. manifest.json).
     bool tar_read_member(struct archive *a, const std::string &member, std::string &out);

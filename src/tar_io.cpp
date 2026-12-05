@@ -11,6 +11,9 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
+#include <cstdio>
+#include <cstdint>
 #include <vector>
 
 #include <fcntl.h>
@@ -26,6 +29,75 @@ namespace tapir
     {
         if (bsize > 0 && pos >= 0) { out_block = pos / bsize; out_offset = pos % bsize; }
         else                       { out_block = -1;           out_offset = -1; }
+    }
+
+    // True if `s` is well-formed UTF-8 (no overlong forms, surrogates or code
+    // points above U+10FFFF).
+    bool is_utf8(std::string_view s)
+    {
+        std::size_t i = 0;
+        while (i < s.size())
+        {
+            const unsigned char c = static_cast<unsigned char>(s[i]);
+            std::size_t n = 0;
+            std::uint32_t cp = 0, min = 0;
+            if (c < 0x80) { ++i; continue; }
+            else if ((c & 0xe0) == 0xc0) { n = 1; cp = c & 0x1f; min = 0x80; }
+            else if ((c & 0xf0) == 0xe0) { n = 2; cp = c & 0x0f; min = 0x800; }
+            else if ((c & 0xf8) == 0xf0) { n = 3; cp = c & 0x07; min = 0x10000; }
+            else
+                return false;
+            if (s.size() - i <= n) // not enough continuation bytes
+                return false;
+            for (std::size_t k = 1; k <= n; ++k)
+            {
+                const unsigned char d = static_cast<unsigned char>(s[i + k]);
+                if ((d & 0xc0) != 0x80)
+                    return false;
+                cp = (cp << 6) | (d & 0x3f);
+            }
+            if (cp < min || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff))
+                return false;
+            i += n + 1;
+        }
+        return true;
+    }
+
+    // Give `e` its member name and write its header.
+    //
+    // The name is set as plain bytes, not with archive_entry_set_pathname_utf8.
+    // Under a locale that is not UTF-8 (C or POSIX, as under cron, systemd or
+    // env -i) libarchive cannot turn a name it holds only as UTF-8 into the
+    // locale's character set; the pax writer then has no name at all and
+    // crashes (strlen(NULL) in add_pax_attr). Set as bytes, a UTF-8 locale
+    // writes exactly what it wrote before, and any other locale writes the same
+    // bytes behind a "hdrcharset=BINARY" record and returns ARCHIVE_WARN; the
+    // header is written all the same. Readers take the name as UTF-8 if they
+    // can and as bytes if not (epath), so both read back as the same name.
+    //
+    // A name that is not UTF-8 is refused: indexes and file lists are JSON,
+    // which holds only UTF-8.
+    static bool write_named_header(struct archive *out, struct archive_entry *e, const std::string &name)
+    {
+        if (!is_utf8(name))
+        {
+            std::fprintf(stderr, "error: '%s': the file name is not UTF-8; tapir keeps names as UTF-8\n",
+                         name.c_str());
+            return false;
+        }
+        archive_entry_copy_pathname(e, name.c_str());
+        const int r = archive_write_header(out, e);
+        return r == ARCHIVE_OK || r == ARCHIVE_WARN;
+    }
+
+    // Read the next header. ARCHIVE_WARN counts as read: libarchive returns it
+    // under a locale that is not UTF-8 for a name it cannot convert, and still
+    // gives the name as bytes (epath). Stopping there would drop the member and
+    // everything after it.
+    static int next_header(struct archive *a, struct archive_entry **e)
+    {
+        const int r = archive_read_next_header(a, e);
+        return r == ARCHIVE_WARN ? ARCHIVE_OK : r;
     }
 
     // Match on the UTF-8 member name (locale-independent), tolerating a leading "./".
@@ -114,7 +186,7 @@ namespace tapir
     bool tar_read_member(struct archive *a, const std::string &member, std::string &out)
     {
         struct archive_entry *e;
-        while (archive_read_next_header(a, &e) == ARCHIVE_OK)
+        while (next_header(a, &e) == ARCHIVE_OK)
         {
             if (match(epath(e), member))
             {
@@ -137,7 +209,7 @@ namespace tapir
                      la_int64_t *out_header_pos)
     {
         struct archive_entry *e;
-        while (archive_read_next_header(a, &e) == ARCHIVE_OK)
+        while (next_header(a, &e) == ARCHIVE_OK)
         {
             if (member && !match(epath(e), *member))
             {
@@ -170,12 +242,11 @@ namespace tapir
                         int64_t bsize, int64_t &out_block, int64_t &out_offset)
     {
         ArchiveEntryPtr e(archive_entry_new());
-        archive_entry_set_pathname_utf8(e.get(), f.name.c_str());
         archive_entry_set_size(e.get(), static_cast<la_int64_t>(f.size));
         archive_entry_set_filetype(e.get(), AE_IFREG);
         archive_entry_set_perm(e.get(), f.mode ? f.mode : kFileMode);
         archive_entry_set_mtime(e.get(), f.mtime ? f.mtime : std::time(nullptr), 0);
-        if (archive_write_header(a, e.get()) != ARCHIVE_OK)
+        if (!write_named_header(a, e.get(), f.name))
             return false;
 #ifdef HAVE_ARCHIVE_WRITE_HEADER_POSITION
         const la_int64_t pos = archive_write_header_position(a);
@@ -273,13 +344,12 @@ namespace tapir
     {
         struct archive_entry *e;
         int r;
-        while ((r = archive_read_next_header(in, &e)) == ARCHIVE_OK)
+        while ((r = next_header(in, &e)) == ARCHIVE_OK)
         {
             const std::string name = normalize(epath(e));
             const time_t entry_mtime = archive_entry_mtime(e);
             const mode_t entry_mode = archive_entry_perm(e);
-            archive_entry_set_pathname_utf8(e, name.c_str()); // normalise on-tape name too
-            if (archive_write_header(out, e) != ARCHIVE_OK)
+            if (!write_named_header(out, e, name)) // normalise the on-tape name too
                 return false;
             // Byte offset of this header in the write stream, captured immediately after
             // archive_write_header(). archive_write_header_position() is the tapir fork's
@@ -309,7 +379,7 @@ namespace tapir
     {
         struct archive_entry *e;
         int r;
-        while ((r = archive_read_next_header(a, &e)) == ARCHIVE_OK)
+        while ((r = next_header(a, &e)) == ARCHIVE_OK)
         {
             if (archive_entry_filetype(e) != AE_IFREG)
             {
@@ -370,12 +440,10 @@ namespace tapir
             }
 
             const std::string name = normalize(archive_entry_pathname(e.get()));
-            archive_entry_set_pathname_utf8(e.get(), name.c_str());
-
             const time_t mtime = archive_entry_mtime(e.get());
             const mode_t mode  = archive_entry_perm(e.get());
 
-            if (archive_write_header(out, e.get()) != ARCHIVE_OK)
+            if (!write_named_header(out, e.get(), name))
                 return false;
 
 #ifdef HAVE_ARCHIVE_WRITE_HEADER_POSITION
