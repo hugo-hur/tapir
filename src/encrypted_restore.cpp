@@ -50,9 +50,14 @@ namespace tapir
 
         // ── the destination, without following symbolic links ─────────────────
 
-        // Split "a/b/c" into its components; empty if any is empty, "." or "..".
+        // Split "a/b/c" into its components; empty if the path is not usable
+        // (UsablePath: an empty, "." or ".." component, or a control character).
+        // The file list was checked when it was read; this checks again right
+        // before the names reach the file system.
         std::vector<std::string> Components(std::string_view path)
         {
+            if (!UsablePath(path))
+                return {};
             std::vector<std::string> out;
             std::size_t start = 0;
             for (;;)

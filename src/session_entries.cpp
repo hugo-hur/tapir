@@ -50,23 +50,6 @@ namespace tapir::security
             return j;
         }
 
-        // A path is usable if it is not empty, is relative and has no empty, "." or ".." component.
-        bool UsablePath(std::string_view path)
-        {
-            if (path.empty() || path.front() == '/' || path.back() == '/')
-                return false;
-            std::size_t start = 0;
-            while (start <= path.size())
-            {
-                const std::size_t end = std::min(path.find('/', start), path.size());
-                const std::string_view part = path.substr(start, end - start);
-                if (part.empty() || part == "." || part == "..")
-                    return false;
-                start = end + 1;
-            }
-            return true;
-        }
-
         std::optional<EntryOp> OpFromJson(const json &item)
         {
             bool ok = true;
@@ -109,6 +92,28 @@ namespace tapir::security
             return op;
         }
     } // namespace
+
+    bool UsablePath(std::string_view path)
+    {
+        if (path.empty() || path.front() == '/' || path.back() == '/')
+            return false;
+        // A NUL would end the name where the C library sees it: "..\0x" passes a
+        // comparison with ".." and then opens the parent directory. Other control
+        // characters are refused too, so that a name prints as what it is.
+        for (const char c : path)
+            if (static_cast<unsigned char>(c) < 0x20 || c == '\x7f')
+                return false;
+        std::size_t start = 0;
+        while (start <= path.size())
+        {
+            const std::size_t end = std::min(path.find('/', start), path.size());
+            const std::string_view part = path.substr(start, end - start);
+            if (part.empty() || part == "." || part == "..")
+                return false;
+            start = end + 1;
+        }
+        return true;
+    }
 
     std::vector<std::byte> EntriesToBytes(const SessionEntries &entries)
     {

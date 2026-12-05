@@ -308,6 +308,13 @@ static void test_session_entries()
     CHECK(!EntriesFromBytes(text(R"({"version":1,"ops":[{"op":"chmod","path":"a"}]})"))); // unknown operation
     CHECK(!EntriesFromBytes(text(R"({"version":1,"ops":[{"op":"delete","path":"/a"}]})")));
     CHECK(!EntriesFromBytes(text(R"({"version":1,"ops":[{"op":"delete","path":"a/../b"}]})")));
+    // A NUL would end the name where the C library sees it ("..\0x" opens ".."); other control characters are refused too.
+    CHECK(!EntriesFromBytes(text(R"({"version":1,"ops":[{"op":"rename","path":"a","to":"..\u0000x/b"}]})")));
+    CHECK(!EntriesFromBytes(text(R"({"version":1,"ops":[{"op":"rename","path":"a\u0000","to":"b"}]})")));
+    CHECK(!EntriesFromBytes(text(R"({"version":1,"ops":[{"op":"delete","path":"a\nb"}]})")));
+    CHECK(!EntriesFromBytes(text(R"({"version":1,"ops":[{"op":"file","path":"a\u007f","size":1,"mtime":0}]})")));
+    CHECK(EntriesFromBytes(text(R"({"version":1,"ops":[{"op":"delete","path":"\u00e4 b"}]})"))); // UTF-8 and spaces are fine
+    CHECK(!UsablePath(std::string("..\0x", 4)) && !UsablePath("a\tb") && UsablePath("a b/c"));
     CHECK(!EntriesFromBytes(text(R"({"version":1,"ops":[{"op":"file","path":"a","size":-1,"mtime":0}]})")));
     CHECK(EntriesFromBytes(text(R"({"version":1,"ops":[]})")) == std::optional(SessionEntries{}));
 }

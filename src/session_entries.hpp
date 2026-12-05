@@ -28,6 +28,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace tapir::security
@@ -65,6 +66,10 @@ namespace tapir::security
         std::vector<EntryOp> ops; // in the order they happened
         friend bool operator==(const SessionEntries &, const SessionEntries &) = default;
     };
+
+    // True if `path` can name a file in the archive: not empty, relative, no
+    // empty, "." or ".." component, and no NUL or other control character.
+    bool UsablePath(std::string_view path);
 
     // The list as bytes (JSON text), ready for SealEntries().
     std::vector<std::byte> EntriesToBytes(const SessionEntries &entries);

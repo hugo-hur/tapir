@@ -140,7 +140,7 @@ namespace tapir
         for (const std::string &name : names)
         {
             std::string member = tar_member_name(name);
-            if (member.empty())
+            if (member.empty() || !UsablePath(member))
                 throw AppendError("'" + name + "' is not a usable file name");
             if (!files.insert(member).second)
                 throw AppendError("'" + member + "' is listed more than once");

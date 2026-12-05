@@ -21,6 +21,7 @@
 #include "tape_format.hpp"
 #include "tape_keys.hpp"
 #include "tape_manifest.hpp"
+#include "tape_stream.hpp"
 #include "tar_io.hpp"
 #include "test_sim_card.hpp"
 #include "trust.hpp"
@@ -534,6 +535,85 @@ static void test_direct_trust()
     CHECK(o.all_verified && o.restored == 1 && read_text("out_direct/direct.txt") == "written by a card no master certified\n");
 }
 
+// A writer host that holds the writer card signs a session whose file list
+// renames a file it wrote honestly to `to`. The card signs the statement, not
+// the list, so the history verifies; the list itself must be refused.
+static std::string hostile_rename(IssuerCard &issuer, const std::string &json1, const std::string &from,
+                                  const std::string &to, std::uint32_t data_tape_file)
+{
+    const EncryptedManifest m1 = *ManifestFromJson(json1);
+    WriteSession s = BeginWriteSession(issuer, m1.genesis, StatementHash(m1.groups.back().statement), data_tape_file,
+                                       kBlockFactor);
+    DataFileSummary summary;
+    {
+        Fd fd(::open(tape_file(data_tape_file).c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600));
+        const int raw = fd.get();
+        EncryptedFileWriter w(MakeHeader(m1.genesis, s), s, [raw](std::span<const std::byte> b) {
+            return ::write(raw, b.data(), b.size()) == static_cast<ssize_t>(b.size());
+        });
+        w.Finish(summary);
+    }
+    SessionEntries entries;
+    EntryOp op;
+    op.kind = EntryOp::Kind::Rename;
+    op.path = from;
+    op.to = to;
+    entries.ops.push_back(op);
+    Statement st;
+    st.data_tape_file = data_tape_file;
+    st.block_factor = kBlockFactor;
+    st.block_count = summary.block_count;
+    st.root = summary.root;
+    st.genesis_hash = GenesisHash(m1.genesis);
+    st.claimed_time = 1796299200;
+    SessionGroup g = MakeGroup(s, st, data_tape_file + 1, {}, {}, EntriesToBytes(entries));
+    CardSignature sig = EndWriteSession(issuer, s, StatementBodyHash(g.statement));
+    return ManifestToJson(AppendSession(m1, s, std::move(g), std::move(sig)));
+}
+
+static void test_hostile_names()
+{
+    std::puts("-- a file list with a NUL or control character in a name");
+    SoftOpeningCard card(kClientPin, 20);
+    card.Login(kClientPin);
+    SimIssuerCard issuer(kAdminPin, 32);
+    issuer.Login(kAdminPin);
+    issuer.GenerateKeys();
+    const std::vector<OpeningKey> keys{card.PublicKey()};
+    issuer.LoadKeyList(keys);
+    issuer.Logout();
+    TrustPolicy direct;
+    direct.writers = {fp_of(issuer.PublicKey())};
+
+    const std::string json0 = StartEncryptedTape(issuer, Certification::DirectTrust);
+
+    // The honest writer refuses such a name before anything is written.
+    {
+        EncryptedAppend run(json0, issuer);
+        bool refused = false;
+        try { run.CheckNames({std::string("bad\nname.txt")}); }
+        catch (const AppendError &) { refused = true; }
+        CHECK(refused);
+    }
+
+    write_file("payload.txt", "echo owned\n");
+    const std::string json1 = run_with_files(json0, issuer, {"payload.txt"}, 21, 1796212800);
+
+    // "..\0x" is not "..", but the C library sees "..": out of the destination.
+    const std::vector<std::string> names = {std::string("..\0x/..\0y/pwned.txt", 20),
+                                            std::string("a\0/b.txt", 8), "line\nbreak.txt", "del\x7f.txt"};
+    std::uint32_t tf = 23;
+    for (const std::string &to : names)
+    {
+        const std::string json2 = hostile_rename(issuer, json1, "payload.txt", to, tf);
+        tf += 2;
+        EncryptedRestore r(json2, direct); // the history and the trust verify
+        // Unlock must refuse; if it did not, the restore is what would escape.
+        CHECK_REFUSED((r.Unlock(card), restore(r, {}, "hostile/a/b")), "not one this build can read");
+    }
+    CHECK(!fs::exists("pwned.txt") && !fs::exists("hostile/pwned.txt") && !fs::exists("hostile/a/pwned.txt"));
+}
+
 int main()
 {
     tapir::security::testing::RequireCardSim("test_encrypted_restore");
@@ -549,6 +629,7 @@ int main()
     {
         test_restore();
         test_direct_trust();
+        test_hostile_names();
     }
     catch (const std::exception &e)
     {
