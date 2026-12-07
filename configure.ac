@@ -8,7 +8,7 @@
 #   4. libfuse 3 (>= 3.0), required.
 #   5. nlohmann/json (>= 3.0) for parsing the manifest index.
 #   6. libcrypto (OpenSSL) for SHA-256 of appended files.
-#   7. optionally OpenSSL >= 3.5 (ML-KEM) for the encryption primitives.
+#   7. optionally OpenSSL >= 3.5 (ML-KEM) and ICU for the encryption code.
 #   8. optionally a JDK, jCardSim and JavacardPQC, to test against the issuer applet.
 #
 # Bootstrap with:  autoreconf -i   (the C++ std macros are vendored in m4/, so
@@ -344,6 +344,15 @@ AS_IF([test "x$enable_encryption" != "xno"],
   [PKG_CHECK_EXISTS([libcrypto >= 3.5], [have_encryption=yes], [have_encryption=no])])
 AS_IF([test "x$enable_encryption" = "xyes" && test "x$have_encryption" != "xyes"],
   [AC_MSG_ERROR([--enable-encryption=yes needs libcrypto (OpenSSL) >= 3.5 for ML-KEM])])
+# Encrypted tapes compare file names in Unicode NFC form (src/name_form.cpp),
+# which ICU provides. ICU goes into LIBS so every program and test links it.
+AS_IF([test "x$have_encryption" = "xyes"],
+  [PKG_CHECK_MODULES([ICU], [icu-uc >= 60],
+     [CPPFLAGS="$CPPFLAGS $ICU_CFLAGS"; LIBS="$ICU_LIBS $LIBS"],
+     [AS_IF([test "x$enable_encryption" = "xyes"],
+        [AC_MSG_ERROR([--enable-encryption=yes needs ICU (icu-uc >= 60) for file name normalisation — install libicu-dev])],
+        [AC_MSG_WARN([ICU (icu-uc >= 60) not found; encryption is not built — install libicu-dev])
+         have_encryption=no])])])
 AS_IF([test "x$have_encryption" = "xyes"],
   [AC_DEFINE([TAPIR_ENCRYPTION], [1],
      [Define if the encryption primitives are built (needs OpenSSL >= 3.5).])])

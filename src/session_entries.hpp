@@ -86,7 +86,10 @@ namespace tapir::security
         std::uint32_t block_factor = 0;
         friend bool operator==(const ListedFile &, const ListedFile &) = default;
     };
-    // path → file, for everything that currently exists.
+    // NameForm(path) → file, for everything that currently exists. The key is the
+    // name's NFC form (name_form.hpp), so two spellings of the same text are one
+    // file, as they are one name tag; `file.file.path` keeps the bytes the file
+    // was written under, which is the name a restore gives it.
     using Listing = std::map<std::string, ListedFile>;
 
     // Replay one session's list on top of `listing`. Call for every session of

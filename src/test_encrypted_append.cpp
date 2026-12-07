@@ -299,6 +299,31 @@ static void test_session_entries()
     ApplyEntries(other, s3, st1);
     CHECK(other.contains("dx"));
 
+    // The listing is keyed by name form (NFC): a later file under another spelling of the
+    // same name replaces the earlier one, and keeps the bytes it was written under.
+    const std::string nfc = "caf\xc3\xa9", nfd = "cafe\xcc\x81";
+    Listing spelled;
+    SessionEntries t1, t2, t3;
+    t1.ops.push_back(EntryOp{EntryOp::Kind::File, FileEntry{nfd, 1, 1, 0, "", -1, -1}, {}, {}});
+    t1.ops.push_back(EntryOp{EntryOp::Kind::File, FileEntry{nfd + "/x", 2, 1, 0, "", -1, -1}, {}, {}});
+    ApplyEntries(spelled, t1, st1);
+    CHECK(spelled.size() == 2 && spelled.contains(nfc) && spelled.at(nfc).file.path == nfd);
+    t2.ops.push_back(EntryOp{EntryOp::Kind::File, FileEntry{nfc, 3, 1, 0, "", -1, -1}, {}, {}});
+    ApplyEntries(spelled, t2, st2);
+    CHECK(spelled.size() == 2 && spelled.at(nfc).file.path == nfc && spelled.at(nfc).file.size == 3 &&
+          spelled.at(nfc).generation == 2);
+    // Delete and rename match by name form too; a rename keeps the rest of each path as written.
+    t3.ops.push_back(EntryOp{EntryOp::Kind::Rename, {}, nfc, "renamed"});
+    t3.ops.push_back(EntryOp{EntryOp::Kind::Rename, {}, "renamed", "caf\xc3\xa9s"});
+    ApplyEntries(spelled, t3, st2);
+    CHECK(spelled.size() == 2 && spelled.contains("caf\xc3\xa9s") && spelled.contains("caf\xc3\xa9s/x"));
+    CHECK(spelled.at("caf\xc3\xa9s/x").file.path == "caf\xc3\xa9s/x" && spelled.at("caf\xc3\xa9s/x").tape_member == nfd + "/x");
+    SessionEntries t4;
+    t4.ops.push_back(EntryOp{EntryOp::Kind::Rename, {}, "cafe\xcc\x81s", "caf\xc3\xa9s"}); // a respelling only
+    t4.ops.push_back(EntryOp{EntryOp::Kind::Delete, {}, "cafe\xcc\x81s/x"});
+    ApplyEntries(spelled, t4, st2);
+    CHECK(spelled.size() == 1 && spelled.contains("caf\xc3\xa9s") && spelled.at("caf\xc3\xa9s").file.path == "caf\xc3\xa9s");
+
     const auto text = [](std::string_view s) {
         const auto b = AsBytes(s);
         return std::vector<std::byte>(b.begin(), b.end());
@@ -387,6 +412,10 @@ static void test_runs()
         CHECK_REFUSED(run.CheckNames({"dir/sub"}), "is a directory");
         CHECK_REFUSED(run.CheckNames({"alpha.txt/inside"}), "is a file on the tape");
         CHECK_REFUSED(run.CheckNames({"new", "./new"}), "more than once");
+        // One text written two ways is one name (NFC), in a list as on the tape.
+        CHECK_REFUSED(run.CheckNames({"caf\xc3\xa9", "cafe\xcc\x81"}), "same name, written two ways");
+        CHECK_REFUSED(run.CheckNames({"dir/sub/\xe2\x84\xaa", "dir/sub/K"}), "same name, written two ways");
+        CHECK_REFUSED(run.CheckNames({"cafe\xcc\x81", "caf\xc3\xa9/x"}), "both as a file and as a directory");
         CHECK_REFUSED(run.CheckNames({"new", "new/inside"}), "both as a file and as a directory");
         CHECK_REFUSED(run.CheckNames({"./"}), "not a usable file name");
         run.CheckNames({"new", "dir/new", "dir/sub/deeper/new", "alpha.txt2", "dirx"}); // all fine

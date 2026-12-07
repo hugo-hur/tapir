@@ -10,7 +10,7 @@ libtapir_a_CPPFLAGS = $(LIBARCHIVE_CFLAGS) $(JSON_CFLAGS) $(CRYPTO_CFLAGS)
 # see configure --enable-encryption.
 if TAPIR_ENCRYPTION
 libtapir_a_SOURCES += crypto.cpp crypto.hpp lms.cpp lms.hpp card.cpp card.hpp card_apdu.cpp card_apdu.hpp trust.cpp trust.hpp \
-                      tape_keys.cpp tape_keys.hpp \
+                      tape_keys.cpp tape_keys.hpp name_form.cpp name_form.hpp \
                       tape_format.cpp tape_format.hpp tape_manifest.cpp tape_manifest.hpp \
                       tape_stream.cpp tape_stream.hpp parallel.cpp parallel.hpp session_entries.cpp session_entries.hpp \
                       encrypted_append.cpp encrypted_append.hpp encrypted_restore.cpp encrypted_restore.hpp \

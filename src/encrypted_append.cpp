@@ -3,6 +3,7 @@
 
 #include "encrypted_append.hpp"
 
+#include "name_form.hpp"
 #include "raii.hpp"
 #include "session_entries.hpp"
 #include "tape_format.hpp"
@@ -15,6 +16,7 @@
 
 #include <cerrno>
 #include <cstddef>
+#include <map>
 #include <span>
 #include <utility>
 
@@ -136,16 +138,20 @@ namespace tapir
             return live_.contains(MakeNameTag(key.span(), kind, TagPath(member)));
         };
 
-        std::set<std::string> files;
+        // Keyed by the name's NFC form: two spellings of the same text are one name.
+        std::map<std::string, std::string> files; // form -> member as given
         for (const std::string &name : names)
         {
             std::string member = tar_member_name(name);
             if (member.empty() || !UsablePath(member))
                 throw AppendError("'" + name + "' is not a usable file name");
-            if (!files.insert(member).second)
-                throw AppendError("'" + member + "' is listed more than once");
+            const auto [at, added] = files.emplace(NameForm(member), member);
+            if (!added)
+                throw AppendError(at->second == member ? "'" + member + "' is listed more than once"
+                                                       : "'" + at->second + "' and '" + member +
+                                                             "' are the same name, written two ways");
         }
-        for (const std::string &member : files)
+        for (const auto &[form, member] : files)
         {
             if (is_live(NameKind::File, member))
                 throw AppendError("'" + member + "' already exists on the tape");
@@ -156,7 +162,7 @@ namespace tapir
                 if (is_live(NameKind::File, dir))
                     throw AppendError("'" + std::string(dir) + "' is a file on the tape, so '" + member +
                                       "' cannot be put under it");
-                if (files.contains(std::string(dir)))
+                if (files.contains(NameForm(dir)))
                     throw AppendError("'" + std::string(dir) + "' is listed both as a file and as a directory");
             }
         }

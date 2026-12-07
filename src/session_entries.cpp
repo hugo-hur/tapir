@@ -4,6 +4,7 @@
 #include "session_entries.hpp"
 
 #include "json_codec.hpp"
+#include "name_form.hpp"
 
 #include <algorithm>
 #include <string_view>
@@ -23,6 +24,19 @@ namespace tapir::security
         {
             return candidate == path ||
                    (candidate.size() > path.size() && candidate.starts_with(path) && candidate[path.size()] == '/');
+        }
+
+        // `raw` with its first `count` components replaced by `prefix`.
+        std::string ReplaceComponents(std::string_view raw, std::size_t count, std::string_view prefix)
+        {
+            std::size_t at = 0;
+            for (std::size_t i = 0; i < count && at != std::string_view::npos; ++i)
+            {
+                at = raw.find('/', at);
+                if (at != std::string_view::npos && i + 1 < count)
+                    ++at;
+            }
+            return std::string(prefix) + (at == std::string_view::npos ? std::string() : std::string(raw.substr(at)));
         }
 
         json OpJson(const EntryOp &op)
@@ -158,30 +172,39 @@ namespace tapir::security
             switch (op.kind)
             {
             case EntryOp::Kind::File:
-                listing[op.file.path] =
+                listing[NameForm(op.file.path)] =
                     ListedFile{op.file, {}, statement.generation, statement.data_tape_file, statement.block_factor};
                 break;
 
             case EntryOp::Kind::Delete:
-                std::erase_if(listing, [&](const auto &item) { return IsAtOrUnder(item.first, op.path); });
+            {
+                const std::string form = NameForm(op.path);
+                std::erase_if(listing, [&](const auto &item) { return IsAtOrUnder(item.first, form); });
                 break;
+            }
 
             case EntryOp::Kind::Rename:
             {
                 if (op.path == op.to)
                     break;
-                // Whatever was at the destination is replaced, as rename(2) does.
-                std::erase_if(listing, [&](const auto &item) { return IsAtOrUnder(item.first, op.to); });
+                const std::string from = NameForm(op.path), to = NameForm(op.to);
+                // NFC keeps every "/", so the source's form and its spelling in
+                // each listed path have the same number of components.
+                const std::size_t count = static_cast<std::size_t>(std::count(from.begin(), from.end(), '/')) + 1;
+                // Whatever was at the destination is replaced, as rename(2) does;
+                // a rename to another spelling of the same name only respells it.
+                if (from != to)
+                    std::erase_if(listing, [&](const auto &item) { return IsAtOrUnder(item.first, to); });
                 std::vector<std::pair<std::string, ListedFile>> moved;
                 for (auto it = listing.begin(); it != listing.end();)
                 {
-                    if (IsAtOrUnder(it->first, op.path))
+                    if (IsAtOrUnder(it->first, from))
                     {
-                        std::string renamed = op.to + it->first.substr(op.path.size());
+                        std::string renamed = to + it->first.substr(from.size());
                         ListedFile file = std::move(it->second);
                         if (file.tape_member.empty())
-                            file.tape_member = it->first; // the name its tar header still carries
-                        file.file.path = renamed;
+                            file.tape_member = file.file.path; // the name its tar header still carries
+                        file.file.path = ReplaceComponents(file.file.path, count, op.to);
                         moved.emplace_back(std::move(renamed), std::move(file));
                         it = listing.erase(it);
                     }

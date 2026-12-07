@@ -54,11 +54,12 @@ namespace tapir::security
 
     // ── name tags ────────────────────────────────────────────────────────────────
     //
-    //   tag = HMAC-SHA-256(K_name, type ‖ path)[0..16]      type: "f" file, "d" directory
+    //   tag = HMAC-SHA-256(K_name, type ‖ NameForm(path))[0..16]   type: "f" file, "d" directory
     //
     // `path` is the absolute path inside the archive ("/dir/file", no trailing
-    // slash), taken byte for byte: two names that differ in their bytes are two
-    // files to the filesystem, so they get two tags.
+    // slash). It is tagged in its NFC form (name_form.hpp), so the same text
+    // gets the same tag whichever way its characters were composed; a path that
+    // is not valid UTF-8 is tagged byte for byte. Hugo's decision, 2026-12-06.
     inline constexpr std::size_t kNameTagSize = 16;
     using NameTag = std::array<std::byte, kNameTagSize>;
 

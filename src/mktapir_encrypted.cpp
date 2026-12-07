@@ -583,7 +583,7 @@ namespace tapir::mk
                 {
                     std::printf("%04o %14llu  %s  %s\n", static_cast<unsigned>(file.file.perm),
                                 static_cast<unsigned long long>(file.file.size), UtcTime(file.file.mtime).c_str(),
-                                path.c_str());
+                                file.file.path.c_str()); // as written, not the key's NFC form
                     bytes += file.file.size;
                 }
                 std::fprintf(stderr, "mktapir: %zu file(s), %llu byte(s)\n", restore.listing().size(),

@@ -4,6 +4,7 @@
 #include "encrypted_restore.hpp"
 
 #include "encrypted_append.hpp"
+#include "name_form.hpp"
 #include "raii.hpp"
 #include "security.hpp"
 #include "tape_format.hpp"
@@ -638,7 +639,7 @@ namespace tapir
                 m.pop_back();
             if (m == ".")
                 m.clear();
-            wanted.push_back(std::move(m));
+            wanted.push_back(NameForm(m)); // the listing is keyed by name form
         }
         std::vector<bool> matched(wanted.size(), false);
 

@@ -13,6 +13,7 @@
 #include "test_sim_card.hpp"
 #include "crypto.hpp"
 #include "index.hpp"
+#include "name_form.hpp"
 #include "tape_format.hpp"
 #include "tape_keys.hpp"
 #include "tape_manifest.hpp"
@@ -104,9 +105,23 @@ static void test_name_tags()
     CHECK(file != MakeNameTag(other_key.span(), NameKind::File, "/photos/2026/img_0001.raw"));
     // A file "x" in "/a/b" and a file "b/x" in "/a" are the same path; a directory "/a" and a file "/a" are not.
     CHECK(MakeNameTag(key.span(), NameKind::File, "/a") != MakeNameTag(key.span(), NameKind::Directory, "/a"));
-    // Bytes are taken as they are: composed and decomposed forms of one visible name are two names.
-    CHECK(MakeNameTag(key.span(), NameKind::File, "/caf\xc3\xa9") !=
+    // Names are tagged as text, in NFC form: a precomposed é (U+00E9) and e + combining acute
+    // (U+0065 U+0301) are one name, and so are U+212A KELVIN SIGN and "K" (a singleton in NFC).
+    CHECK(MakeNameTag(key.span(), NameKind::File, "/caf\xc3\xa9") ==
           MakeNameTag(key.span(), NameKind::File, "/cafe\xcc\x81"));
+    CHECK(MakeNameTag(key.span(), NameKind::File, "/\xe2\x84\xaa") == MakeNameTag(key.span(), NameKind::File, "/K"));
+    // NFC, not NFKC: a ligature and the letters it stands for stay two names.
+    CHECK(MakeNameTag(key.span(), NameKind::File, "/\xef\xac\x81") != MakeNameTag(key.span(), NameKind::File, "/fi"));
+    // Not UTF-8 (Latin-1 é): tagged byte for byte, and not the same name as the text "café".
+    CHECK(MakeNameTag(key.span(), NameKind::File, "/caf\xe9") == MakeNameTag(key.span(), NameKind::File, "/caf\xe9"));
+    CHECK(MakeNameTag(key.span(), NameKind::File, "/caf\xe9") !=
+          MakeNameTag(key.span(), NameKind::File, "/caf\xc3\xa9"));
+    {
+        // tag = HMAC-SHA-256(K_name, type ‖ NFC(path)): the decomposed name is hashed composed.
+        const Hash nfc_mac = HmacSha256(key.span(), AsBytes(std::string_view("f/caf\xc3\xa9")));
+        const NameTag nfd = MakeNameTag(key.span(), NameKind::File, "/cafe\xcc\x81");
+        CHECK(std::equal(nfd.begin(), nfd.end(), nfc_mac.begin()));
+    }
 
     // tag = HMAC-SHA-256(K_name, type ‖ path), first 16 bytes
     const std::string message = "f/photos/2026/img_0001.raw";
@@ -126,6 +141,35 @@ static void test_name_tags()
     CHECK(h != TagsHash(std::vector{c}, std::vector{a, b}));
     CHECK(TagsHash(none, none) == TagsHash(none, none));
     CHECK(TagsHash(std::vector{a}, none) != TagsHash(none, std::vector{a}));
+}
+
+static void test_name_form()
+{
+    std::puts("-- name form: NFC for UTF-8, bytes as they are otherwise");
+    CHECK(NameForm("plain/ascii.txt") == "plain/ascii.txt");
+    CHECK(NameForm("cafe\xcc\x81") == "caf\xc3\xa9");                  // composed
+    CHECK(NameForm("caf\xc3\xa9") == "caf\xc3\xa9");                    // already NFC
+    CHECK(NameForm("\xe2\x84\xaa") == "K");                             // KELVIN SIGN
+    CHECK(NameForm("\xef\xac\x81") == "\xef\xac\x81");                 // ligature fi: NFKC only
+    CHECK(NameForm("a\xcc\xa3\xcc\x87") == NameForm("a\xcc\x87\xcc\xa3")); // marks put in canonical order
+    CHECK(NameForm("\xea\xb0\x80") == NameForm("\xe1\x84\x80\xe1\x85\xa1")); // Hangul GA, jamo composed
+    // NFC never joins across "/": a path's form is its components' forms.
+    CHECK(NameForm("e/\xcc\x81") == "e/\xcc\x81");
+    CHECK(NameForm("cafe\xcc\x81/cafe\xcc\x81") == "caf\xc3\xa9/caf\xc3\xa9");
+    // Not UTF-8: left as it is.
+    CHECK(NameForm("caf\xe9") == "caf\xe9");
+    CHECK(NameForm(std::string_view("a\0b", 3)) == std::string_view("a\0b", 3));
+
+    CHECK(IsValidUtf8(""));
+    CHECK(IsValidUtf8("\x7f\xc2\x80\xdf\xbf\xe0\xa0\x80\xef\xbf\xbf\xf0\x90\x80\x80\xf4\x8f\xbf\xbf"));
+    CHECK(!IsValidUtf8("\x80"));             // a lone continuation byte
+    CHECK(!IsValidUtf8("\xc0\xaf"));         // overlong "/"
+    CHECK(!IsValidUtf8("\xe0\x80\xaf"));     // overlong "/", three bytes
+    CHECK(!IsValidUtf8("\xed\xa0\x80"));     // a surrogate
+    CHECK(!IsValidUtf8("\xf4\x90\x80\x80")); // above U+10FFFF
+    CHECK(!IsValidUtf8("\xc3"));             // truncated
+    CHECK(!IsValidUtf8("\xe2\x84"));         // truncated
+    CHECK(!IsValidUtf8("\xc3\x28"));         // not a continuation
 }
 
 static void test_entries()
@@ -439,6 +483,7 @@ int main()
 {
     tapir::security::testing::RequireCardSim("test_tape_manifest");
     std::puts("== manifest of an encrypted tape ==");
+    test_name_form();
     test_name_tags();
     test_entries();
     test_tape();

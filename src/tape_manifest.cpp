@@ -5,6 +5,7 @@
 
 #include "byte_writer.hpp"
 #include "json_codec.hpp"
+#include "name_form.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -137,8 +138,9 @@ namespace tapir::security
 
     NameTag MakeNameTag(std::span<const std::byte, kKeySize> name_key, NameKind kind, std::string_view path)
     {
-        ByteWriter w(1 + path.size());
-        w.U8(static_cast<std::uint8_t>(kind)).Bytes(AsBytes(path));
+        const std::string form = NameForm(path);
+        ByteWriter w(1 + form.size());
+        w.U8(static_cast<std::uint8_t>(kind)).Bytes(AsBytes(form));
         const Hash mac = HmacSha256(name_key, w.View());
         NameTag tag;
         std::copy_n(mac.begin(), kNameTagSize, tag.begin());
