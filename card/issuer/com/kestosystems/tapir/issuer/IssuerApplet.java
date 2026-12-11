@@ -9,8 +9,11 @@
  * gives out twice, the one step back, the statement link it builds itself,
  * and the signatures it holds back to end open sessions and close open tapes.
  *
- * STATUS: runs in the jCardSim simulator for tapir's tests (card/sim). Never
- * converted to a CAP file, never run on a card.
+ * STATUS: runs in the jCardSim simulator for tapir's tests (card/sim). On
+ * 2026-12-11 it converted to a CAP file for Java Card 3.0.5 without int (with
+ * javacard-pqc's build tools; tapir has no CAP build yet) and installed on an
+ * NXP J3R180 at height 10, next to javacard-pqc's HssToken applet; only its
+ * STATUS command has run there.
  *
  * The same code is also the provider's MASTER card: installed in that role it
  * only certifies issuer cards (CERTIFY) and refuses every tape command, and an
@@ -70,7 +73,6 @@ import javacard.framework.ISO7816;
 import javacard.framework.ISOException;
 import javacard.framework.JCSystem;
 import javacard.framework.OwnerPIN;
-import javacard.framework.SystemException;
 import javacard.framework.Util;
 import javacard.security.MessageDigest;
 import javacard.security.RandomData;
@@ -184,7 +186,7 @@ public final class IssuerApplet extends Applet {
 
     private IssuerApplet(byte height, byte width, short supply, byte[] pinBytes, short pinOff,
             byte pinLen, byte role) {
-        lms = new Lms(height, width, transientOrNot(Lms.WORK_LEN));
+        lms = new Lms(height, width, transientArray(Lms.WORK_LEN));
         if (supply < 1 || supply > lms.capacity()) {
             ISOException.throwIt(ISO7816.SW_WRONG_DATA);
         }
@@ -212,19 +214,20 @@ public final class IssuerApplet extends Applet {
         tSessions = new short[maxTapes];
         tOpen = new short[maxTapes];
         tFinished = new byte[maxTapes];
-        out = transientOrNot((short) (OUT_HEAD + lms.signatureLength()));
-        msg = transientOrNot((short) 160);
-        pad = transientOrNot((short) 64);
+        out = transientArray((short) (OUT_HEAD + lms.signatureLength()));
+        msg = transientArray((short) 160);
+        pad = transientArray((short) 64);
         outState = JCSystem.makeTransientShortArray((short) 2, JCSystem.CLEAR_ON_DESELECT);
     }
 
-    /** A transient array if the card has room for one, else a persistent one. */
-    private static byte[] transientOrNot(short len) {
-        try {
-            return JCSystem.makeTransientByteArray(len, JCSystem.CLEAR_ON_DESELECT);
-        } catch (SystemException e) {
-            return new byte[len];
-        }
+    /**
+     * A transient array, cleared on deselect. There is no persistent fallback:
+     * the work arrays hold secrets at times (LMS hash chains, the HMAC pads of
+     * the card secret, a name key on its way out), so if one does not fit, the
+     * SystemException fails the installation instead.
+     */
+    private static byte[] transientArray(short len) {
+        return JCSystem.makeTransientByteArray(len, JCSystem.CLEAR_ON_DESELECT);
     }
 
     /**
