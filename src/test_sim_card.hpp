@@ -131,6 +131,10 @@ namespace tapir::security::testing
             std::vector<std::byte> out(answer.size() / 2);
             for (std::size_t i = 0; i < out.size(); ++i)
                 out[i] = static_cast<std::byte>(std::stoul(answer.substr(2 * i, 2), nullptr, 16));
+            // A command with Le and no data (case 2) must not get more than Le bytes.
+            const auto le = command.size() == 5 ? std::to_integer<std::size_t>(command[4]) : 0;
+            if (le != 0 && out.size() >= 2 && out.size() - 2 > le)
+                throw std::runtime_error("card simulator: answer longer than Le");
             return out;
         }
 

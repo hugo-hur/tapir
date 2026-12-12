@@ -40,6 +40,12 @@ namespace tapir::security
         };
         constexpr std::uint8_t kCla = 0x80;
         constexpr std::size_t kPiece = 200; // bytes per command when loading a key list or certificate
+        // Bytes asked for per READ: 30 data bytes and the status word fill one
+        // T=1 block of 32, the size a card uses until the reader raises its IFSD.
+        // Some readers never do (the ACR39U with libccid), and then every further
+        // block of an answer costs a character waiting time, about 54 ms on a
+        // J3R180: a 2.5 KB signature reads in 0.5 s this way instead of 4 s.
+        constexpr std::uint8_t kReadPiece = 30;
 
         std::uint16_t U16(std::span<const std::byte> b, std::size_t off)
         {
@@ -131,7 +137,7 @@ namespace tapir::security
     }
 
     std::vector<std::byte> ApduChannel::Command(std::uint8_t ins, std::uint16_t p1p2, std::span<const std::byte> data,
-                                                bool want_answer, const char *what)
+                                                bool want_answer, const char *what, std::uint8_t le)
     {
         if (data.size() > 255)
             throw std::logic_error("card: command data longer than one short APDU");
@@ -143,7 +149,7 @@ namespace tapir::security
             apdu.insert(apdu.end(), data.begin(), data.end());
         }
         if (want_answer)
-            apdu.push_back(std::byte{0}); // Le: up to 256 bytes
+            apdu.push_back(std::byte{le});
         std::vector<std::byte> answer = transport_->Transmit(apdu);
         if (answer.size() < 2)
             Malformed(what);
@@ -162,7 +168,7 @@ namespace tapir::security
         out.reserve(total);
         while (out.size() < total)
         {
-            const auto part = Command(kInsRead, static_cast<std::uint16_t>(out.size()), {}, true, what);
+            const auto part = Command(kInsRead, static_cast<std::uint16_t>(out.size()), {}, true, what, kReadPiece);
             if (part.empty() || part.size() > total - out.size())
                 Malformed(what);
             out.insert(out.end(), part.begin(), part.end());

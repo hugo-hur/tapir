@@ -43,7 +43,7 @@ namespace tapir::security
         // Sends a command; returns the answer's data. A status other than 9000
         // becomes a CardError, or std::runtime_error for one the card should never give.
         std::vector<std::byte> Command(std::uint8_t ins, std::uint16_t p1p2, std::span<const std::byte> data,
-                                       bool want_answer, const char *what);
+                                       bool want_answer, const char *what, std::uint8_t le = 0); // le 0 = up to 256
         // After a command that answers with the length of its output: that output.
         std::vector<std::byte> ReadOutput(std::span<const std::byte> length_answer, const char *what);
         // Sends `bytes` in pieces with the load command, then the end command.
